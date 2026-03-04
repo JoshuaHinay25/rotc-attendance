@@ -1507,7 +1507,12 @@ if ($action === 'view_qr' && isset($_GET['id'])) {
                                             $attendance_stmt = $pdo->prepare("
                                                 SELECT COUNT(*) as count 
                                                 FROM event_attendance_summary 
-                                                WHERE event_id = ? AND check_in_time IS NOT NULL
+                                                WHERE event_id = ?
+                                                  AND (
+                                                      check_in_time IS NOT NULL
+                                                      OR COALESCE(check_in_status, '') IN ('excuse', 'excused')
+                                                      OR COALESCE(check_out_status, '') IN ('excuse', 'excused')
+                                                  )
                                             ");
                                             $attendance_stmt->execute([$event['id']]);
                                             $attended = $attendance_stmt->fetchColumn();

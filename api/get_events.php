@@ -1,120 +1,152 @@
 <?php
 // api/get_events.php
-require_once '../config/database.php';
-require_once '../includes/event_status_helper.php';
 header('Content-Type: application/json');
+header('Access-Control-Allow-Origin: *');
+header('Access-Control-Allow-Methods: GET, OPTIONS');
+header('Access-Control-Allow-Headers: Content-Type, Authorization');
 
-// Enable error reporting for debugging
-error_reporting(E_ALL);
-ini_set('display_errors', 1);
+require_once '../config/database.php';
+
+// Handle preflight OPTIONS request
+if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
+    http_response_code(200);
+    exit();
+}
+
+// Only accept GET requests
+if ($_SERVER['REQUEST_METHOD'] !== 'GET') {
+    http_response_code(405);
+    echo json_encode(['success' => false, 'message' => 'Method not allowed']);
+    exit();
+}
+
+// Get optional filters
+$filter_type = isset($_GET['type']) ? $_GET['type'] : 'all'; // upcoming, past, all
+$cadet_id = isset($_GET['cadet_id']) ? intval($_GET['cadet_id']) : 0;
 
 try {
-    if (!isset($pdo) || !($pdo instanceof PDO)) {
-        throw new Exception('Database connection is not available');
-    }
-
-    ensureEventStatusesAreCurrent($pdo);
-    
-    $status = isset($_GET['status']) ? $_GET['status'] : null;
-    $limit = isset($_GET['limit']) ? intval($_GET['limit']) : 50;
-    $offset = isset($_GET['offset']) ? intval($_GET['offset']) : 0;
-    
-    $query = "SELECT 
-                id,
-                event_name,
-                description,
-                event_date,
-                start_time,
-                end_time,
-                location,
-                status,
-                created_at
-              FROM events";
-    
+    $where_clauses = ["e.deleted_at IS NULL", "e.status != 'cancelled'"];
     $params = [];
     
-    if ($status && $status !== 'all') {
-        $query .= " WHERE status = :status";
-        $params[':status'] = $status;
+    // Filter by type
+    $now = date('Y-m-d H:i:s');
+    
+    if ($filter_type === 'upcoming') {
+        // Events that haven't started yet or are ongoing
+        $where_clauses[] = "CONCAT(e.event_date, ' ', e.end_time) >= ?";
+        $params[] = $now;
+    } elseif ($filter_type === 'past') {
+        // Events that have ended
+        $where_clauses[] = "CONCAT(e.event_date, ' ', e.end_time) < ?";
+        $params[] = $now;
     }
     
-    $query .= " ORDER BY 
+    $where_sql = 'WHERE ' . implode(' AND ', $where_clauses);
+    
+    // Get events with attendance stats if cadet_id provided
+    if ($cadet_id > 0) {
+        $sql = "
+            SELECT 
+                e.*,
+                a.full_name as creator_name,
+                eas.check_in_time,
+                eas.check_in_status,
+                eas.check_out_time,
+                eas.check_out_status,
                 CASE 
-                    WHEN status = 'ongoing' THEN 1
-                    WHEN status = 'scheduled' THEN 2
-                    WHEN status = 'completed' THEN 3
-                    WHEN status = 'cancelled' THEN 4
+                    WHEN NOW() < CONCAT(e.event_date, ' ', e.start_time) THEN 'upcoming'
+                    WHEN NOW() > CONCAT(e.event_date, ' ', e.end_time) AND e.end_time >= e.start_time THEN 'ended'
+                    WHEN NOW() > DATE_ADD(CONCAT(e.event_date, ' ', e.end_time), INTERVAL 1 DAY) AND e.end_time < e.start_time THEN 'ended'
+                    WHEN e.status = 'ongoing' THEN 'ongoing'
+                    ELSE e.status
+                END as event_state
+            FROM events e
+            LEFT JOIN admins a ON e.created_by = a.id
+            LEFT JOIN event_attendance_summary eas ON e.id = eas.event_id AND eas.cadet_id = ?
+            $where_sql
+            ORDER BY 
+                CASE 
+                    WHEN e.status = 'ongoing' THEN 1
+                    WHEN CONCAT(e.event_date, ' ', e.start_time) > NOW() THEN 2
+                    ELSE 3
                 END,
-                event_date DESC,
-                start_time DESC
-              LIMIT :limit OFFSET :offset";
-    
-    $params[':limit'] = $limit;
-    $params[':offset'] = $offset;
-    
-    $stmt = $pdo->prepare($query);
-    
-    // Bind parameters with proper types
-    foreach ($params as $key => $value) {
-        if ($key === ':limit' || $key === ':offset') {
-            $stmt->bindValue($key, $value, PDO::PARAM_INT);
-        } else {
-            $stmt->bindValue($key, $value);
-        }
+                e.event_date ASC,
+                e.start_time ASC
+        ";
+        array_unshift($params, $cadet_id);
+    } else {
+        $sql = "
+            SELECT 
+                e.*,
+                a.full_name as creator_name
+            FROM events e
+            LEFT JOIN admins a ON e.created_by = a.id
+            $where_sql
+            ORDER BY 
+                e.event_date DESC,
+                e.start_time DESC
+        ";
     }
     
-    $stmt->execute();
+    $stmt = $pdo->prepare($sql);
+    $stmt->execute($params);
     $events = $stmt->fetchAll(PDO::FETCH_ASSOC);
     
-    // Get total count
-    $countQuery = "SELECT COUNT(*) as total FROM events";
-    if ($status && $status !== 'all') {
-        $countQuery .= " WHERE status = :status";
-    }
-    $countStmt = $pdo->prepare($countQuery);
-    if ($status && $status !== 'all') {
-        $countStmt->bindValue(':status', $status);
-    }
-    $countStmt->execute();
-    $total = $countStmt->fetch(PDO::FETCH_ASSOC)['total'];
-    
-    // Format the data for Flutter
-    $formattedEvents = array_map(function($event) {
-        return [
-            'id' => $event['id'],
+    // Format events for Flutter app
+    $formatted_events = [];
+    foreach ($events as $event) {
+        // Format date and time
+        $event_date = new DateTime($event['event_date']);
+        $start_time = new DateTime($event['start_time']);
+        $end_time = new DateTime($event['end_time']);
+        
+        // Create formatted strings
+        $formatted_event = [
+            'id' => intval($event['id']),
             'event_name' => $event['event_name'],
-            'description' => $event['description'],
+            'description' => $event['description'] ?? '',
             'event_date' => $event['event_date'],
+            'date_formatted' => $event_date->format('F j, Y'),
             'start_time' => $event['start_time'],
             'end_time' => $event['end_time'],
-            'location' => $event['location'],
+            'time_formatted' => $start_time->format('g:i A') . ' - ' . $end_time->format('g:i A'),
+            'location' => $event['location'] ?? 'TBA',
             'status' => $event['status'],
+            'check_out_enabled' => (bool)$event['check_out_enabled'],
+            'has_qr_in' => !empty($event['qr_in_path']),
+            'has_qr_out' => !empty($event['qr_out_path']),
+            'created_by' => $event['creator_name'] ?? 'Unknown',
             'created_at' => $event['created_at'],
-            'time_formatted' => date('Hi', strtotime($event['start_time'])) . 'H-' . date('Hi', strtotime($event['end_time'])) . 'H',
-            'date_formatted' => date('F j, Y', strtotime($event['event_date']))
         ];
-    }, $events);
+        
+        // Add attendance data if available
+        if ($cadet_id > 0) {
+            $formatted_event['user_attendance'] = [
+                'checked_in' => !empty($event['check_in_time']),
+                'check_in_time' => $event['check_in_time'],
+                'check_in_status' => $event['check_in_status'],
+                'checked_out' => !empty($event['check_out_time']),
+                'check_out_time' => $event['check_out_time'],
+                'check_out_status' => $event['check_out_status'],
+            ];
+            $formatted_event['event_state'] = $event['event_state'] ?? $event['status'];
+        }
+        
+        $formatted_events[] = $formatted_event;
+    }
     
     echo json_encode([
         'success' => true,
-        'events' => $formattedEvents,
-        'total' => intval($total),
-        'limit' => $limit,
-        'offset' => $offset,
-        'count' => count($formattedEvents)
+        'events' => $formatted_events,
+        'count' => count($formatted_events)
     ]);
     
-} catch (PDOException $e) {
-    http_response_code(500);
-    echo json_encode([
-        'success' => false,
-        'message' => 'Database error: ' . $e->getMessage()
-    ]);
 } catch (Exception $e) {
-    http_response_code(500);
+    error_log("Get Events Error: " . $e->getMessage());
     echo json_encode([
         'success' => false,
-        'message' => 'Server error: ' . $e->getMessage()
+        'message' => 'Failed to fetch events',
+        'error' => $e->getMessage()
     ]);
 }
 ?>

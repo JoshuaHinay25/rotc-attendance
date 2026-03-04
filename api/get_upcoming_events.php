@@ -1,82 +1,91 @@
 <?php
 // api/get_upcoming_events.php
-require_once '../config/database.php';
-require_once '../includes/event_status_helper.php';
 header('Content-Type: application/json');
+header('Access-Control-Allow-Origin: *');
+header('Access-Control-Allow-Methods: GET, OPTIONS');
+header('Access-Control-Allow-Headers: Content-Type, Authorization');
 
-// Enable error reporting for debugging
-error_reporting(E_ALL);
-ini_set('display_errors', 1);
+require_once '../config/database.php';
+
+if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
+    http_response_code(200);
+    exit();
+}
+
+if ($_SERVER['REQUEST_METHOD'] !== 'GET') {
+    http_response_code(405);
+    echo json_encode(['success' => false, 'message' => 'Method not allowed']);
+    exit();
+}
 
 try {
-    if (!isset($pdo) || !($pdo instanceof PDO)) {
-        throw new Exception('Database connection is not available');
-    }
-
-    ensureEventStatusesAreCurrent($pdo);
+    $now = date('Y-m-d H:i:s');
     
-    $currentDate = date('Y-m-d');
-    $currentTime = date('H:i:s');
+    $sql = "
+        SELECT 
+            e.*,
+            CASE 
+                WHEN NOW() < CONCAT(e.event_date, ' ', e.start_time) THEN 'upcoming'
+                WHEN NOW() BETWEEN CONCAT(e.event_date, ' ', e.start_time) AND 
+                    CASE 
+                        WHEN e.end_time >= e.start_time THEN CONCAT(e.event_date, ' ', e.end_time)
+                        ELSE DATE_ADD(CONCAT(e.event_date, ' ', e.end_time), INTERVAL 1 DAY)
+                    END THEN 'ongoing'
+                ELSE 'ended'
+            END as event_state
+        FROM events e
+        WHERE e.deleted_at IS NULL 
+        AND e.status != 'cancelled'
+        AND CASE 
+            WHEN e.end_time >= e.start_time THEN CONCAT(e.event_date, ' ', e.end_time)
+            ELSE DATE_ADD(CONCAT(e.event_date, ' ', e.end_time), INTERVAL 1 DAY)
+        END >= ?
+        ORDER BY 
+            CASE 
+                WHEN e.status = 'ongoing' THEN 1
+                WHEN CONCAT(e.event_date, ' ', e.start_time) > NOW() THEN 2
+                ELSE 3
+            END,
+            e.event_date ASC,
+            e.start_time ASC
+        LIMIT 5
+    ";
     
-    $query = "SELECT 
-                id,
-                event_name,
-                description,
-                event_date,
-                start_time,
-                end_time,
-                location,
-                status,
-                created_at
-              FROM events 
-              WHERE status IN ('scheduled', 'ongoing')
-                AND (event_date > :current_date 
-                     OR (event_date = :current_date AND end_time > :current_time))
-              ORDER BY event_date ASC, start_time ASC
-              LIMIT 10";
-    
-    $stmt = $pdo->prepare($query);
-    $stmt->execute([
-        ':current_date' => $currentDate,
-        ':current_time' => $currentTime
-    ]);
-    
+    $stmt = $pdo->prepare($sql);
+    $stmt->execute([$now]);
     $events = $stmt->fetchAll(PDO::FETCH_ASSOC);
     
-    // Format the data for Flutter
-    $formattedEvents = array_map(function($event) {
-        return [
-            'id' => $event['id'],
+    $formatted_events = [];
+    foreach ($events as $event) {
+        $event_date = new DateTime($event['event_date']);
+        $start_time = new DateTime($event['start_time']);
+        $end_time = new DateTime($event['end_time']);
+        
+        $formatted_events[] = [
+            'id' => intval($event['id']),
             'event_name' => $event['event_name'],
-            'description' => $event['description'],
             'event_date' => $event['event_date'],
+            'date_formatted' => $event_date->format('F j, Y'),
             'start_time' => $event['start_time'],
             'end_time' => $event['end_time'],
-            'location' => $event['location'],
+            'time_formatted' => $start_time->format('g:i A') . ' - ' . $end_time->format('g:i A'),
+            'location' => $event['location'] ?? 'TBA',
             'status' => $event['status'],
-            'created_at' => $event['created_at'],
-            'time_formatted' => date('Hi', strtotime($event['start_time'])) . 'H-' . date('Hi', strtotime($event['end_time'])) . 'H',
-            'date_formatted' => date('F j, Y', strtotime($event['event_date']))
+            'event_state' => $event['event_state'],
         ];
-    }, $events);
+    }
     
     echo json_encode([
         'success' => true,
-        'events' => $formattedEvents,
-        'count' => count($formattedEvents)
+        'events' => $formatted_events
     ]);
     
-} catch (PDOException $e) {
-    http_response_code(500);
-    echo json_encode([
-        'success' => false,
-        'message' => 'Database error: ' . $e->getMessage()
-    ]);
 } catch (Exception $e) {
-    http_response_code(500);
+    error_log("Get Upcoming Events Error: " . $e->getMessage());
     echo json_encode([
         'success' => false,
-        'message' => 'Server error: ' . $e->getMessage()
+        'message' => 'Failed to fetch upcoming events',
+        'events' => []
     ]);
 }
 ?>

@@ -1,38 +1,68 @@
 <?php
-// database.php
+// config/database1.php
 // Database configuration and connection
 
-// Database configuration for port 3307
-define('DB_HOST', 'localhost:3306'); // or '127.0.0.1:3307'
+// Database configuration
+define('DB_HOST', 'localhost:3306');
 define('DB_NAME', 'rotc_attendance1');
-define('DB_USER', 'root'); // Change this to your database username
-define('DB_PASS', ''); // Change this to your database password
+define('DB_USER', 'root');
+define('DB_PASS', '');
 define('DB_CHARSET', 'utf8mb4');
+
+// Create global PDO connection variable
+$pdo = null;
+
+try {
+    // Create PDO connection
+    $dsn = "mysql:host=" . DB_HOST . ";dbname=" . DB_NAME . ";charset=" . DB_CHARSET;
+    $options = [
+        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_EMULATE_PREPARES => false,
+        PDO::MYSQL_ATTR_INIT_COMMAND => "SET NAMES " . DB_CHARSET,
+        PDO::ATTR_TIMEOUT => 5
+    ];
+    
+    // Create global $pdo variable
+    $pdo = new PDO($dsn, DB_USER, DB_PASS, $options);
+    
+} catch (PDOException $e) {
+    error_log("Database Connection Error: " . $e->getMessage());
+}
 
 /**
  * Get database connection using PDO
- * @return PDO
- * @throws PDOException
+ * @return PDO|null
  */
 function getDBConnection() {
-    try {
-        $dsn = "mysql:host=" . DB_HOST . ";dbname=" . DB_NAME . ";charset=" . DB_CHARSET;
-        $options = [
-            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-            PDO::ATTR_EMULATE_PREPARES => false,
-            PDO::MYSQL_ATTR_INIT_COMMAND => "SET NAMES " . DB_CHARSET,
-            PDO::ATTR_TIMEOUT => 5 // Connection timeout in seconds
-        ];
-        
-        $pdo = new PDO($dsn, DB_USER, DB_PASS, $options);
-        return $pdo;
-        
-    } catch (PDOException $e) {
-        // Log error securely
-        error_log("Database Connection Error: " . $e->getMessage());
-        throw new PDOException("Database connection failed. Please check if MySQL is running on port 3307.");
+    global $pdo;
+    
+    if (!isset($pdo) || $pdo === null) {
+        try {
+            $dsn = "mysql:host=" . DB_HOST . ";dbname=" . DB_NAME . ";charset=" . DB_CHARSET;
+            $options = [
+                PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+                PDO::ATTR_EMULATE_PREPARES => false,
+                PDO::MYSQL_ATTR_INIT_COMMAND => "SET NAMES " . DB_CHARSET,
+                PDO::ATTR_TIMEOUT => 5
+            ];
+            
+            $pdo = new PDO($dsn, DB_USER, DB_PASS, $options);
+            return $pdo;
+            
+        } catch (PDOException $e) {
+            error_log("Database Connection Error in function: " . $e->getMessage());
+            return null;
+        }
     }
+    
+    return $pdo;
+}
+
+// Test connection immediately to ensure $pdo is set
+if (!isset($pdo) || $pdo === null) {
+    $pdo = getDBConnection();
 }
 
 /**

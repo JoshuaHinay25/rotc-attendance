@@ -1,0 +1,6 @@
+# .htaccess for ROTC app
+# Keep this file minimal. <Directory> blocks are not allowed in .htaccess.
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+</IfModule>

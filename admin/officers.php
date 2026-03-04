@@ -33,38 +33,24 @@ function getRankAbbreviation($rank) {
 
 // Function to format officer name with rank abbreviation
 function formatOfficerName($name, $rank, $class) {
-    // Get rank abbreviation
     $rank_abbr = getRankAbbreviation($rank);
-    
-    // Split the full name into parts
     $name_parts = explode(' ', trim($name));
     
     if (count($name_parts) >= 3) {
-        // Has first, middle, and last name
         $firstname = $name_parts[0];
         $middlename = $name_parts[1];
         $lastname = implode(' ', array_slice($name_parts, 2));
-        
-        // Get middle initial
         $middle_initial = strtoupper(substr($middlename, 0, 1)) . '.';
-        
-        // Format: RANK_ABBR FIRSTNAME MIDDLE INITIAL LASTNAME, CLASS
         $formatted_name = $rank_abbr . ' ' . $firstname . ' ' . $middle_initial . ' ' . $lastname;
     } elseif (count($name_parts) == 2) {
-        // Has first and last name only
         $firstname = $name_parts[0];
         $lastname = $name_parts[1];
-        
-        // Format: RANK_ABBR FIRSTNAME LASTNAME, CLASS
         $formatted_name = $rank_abbr . ' ' . $firstname . ' ' . $lastname;
     } else {
-        // Single name
         $formatted_name = $rank_abbr . ' ' . $name;
     }
     
-    // Add class if exists
     if (!empty($class)) {
-        // Convert class to abbreviation
         $class_abbr = str_replace(['1st Class', '2nd Class', '3rd Class', '4rth Class', '5th Class'], 
                                    ['1CL', '2CL', '3CL', '4CL', '5CL'], $class);
         $formatted_name .= ', ' . $class_abbr;
@@ -125,7 +111,6 @@ $class_options = [
 function uploadProfilePicture($file) {
     $target_dir = "../uploads/officers/";
     
-    // Create directory if it doesn't exist
     if (!file_exists($target_dir)) {
         mkdir($target_dir, 0777, true);
     }
@@ -137,16 +122,13 @@ function uploadProfilePicture($file) {
         return ['success' => false, 'message' => 'Only JPG, JPEG, PNG, GIF & WEBP files are allowed.'];
     }
     
-    // Increased file size limit to 20MB
-    if ($file["size"] > 20000000) { // 20MB max
+    if ($file["size"] > 20000000) {
         return ['success' => false, 'message' => 'File is too large. Maximum size is 20MB.'];
     }
     
-    // Generate unique filename
     $new_filename = uniqid() . '_' . time() . '.' . $file_extension;
     $target_file = $target_dir . $new_filename;
     
-    // Compress and process image
     $result = processAndCompressImage($file["tmp_name"], $target_file, $file_extension);
     
     if ($result['success']) {
@@ -156,23 +138,19 @@ function uploadProfilePicture($file) {
     }
 }
 
-// New function to process and compress images
+// Process and compress images
 function processAndCompressImage($source, $destination, $extension) {
     try {
-        // Set maximum dimensions
         $max_width = 1200;
         $max_height = 1200;
-        $quality = 85; // JPEG quality (0-100)
+        $quality = 85;
         
-        // Get image dimensions
         list($width, $height) = getimagesize($source);
         
-        // Calculate new dimensions
         $ratio = min($max_width / $width, $max_height / $height);
         $new_width = round($width * $ratio);
         $new_height = round($height * $ratio);
         
-        // Create image resource based on type
         switch($extension) {
             case 'jpg':
             case 'jpeg':
@@ -195,10 +173,8 @@ function processAndCompressImage($source, $destination, $extension) {
             return ['success' => false, 'message' => 'Failed to create image resource'];
         }
         
-        // Create new true color image
         $new_image = imagecreatetruecolor($new_width, $new_height);
         
-        // Preserve transparency for PNG
         if ($extension == 'png') {
             imagealphablending($new_image, false);
             imagesavealpha($new_image, true);
@@ -206,25 +182,20 @@ function processAndCompressImage($source, $destination, $extension) {
             imagefilledrectangle($new_image, 0, 0, $new_width, $new_height, $transparent);
         }
         
-        // Resize image
         imagecopyresampled($new_image, $image, 0, 0, 0, 0, $new_width, $new_height, $width, $height);
         
-        // Auto background removal simulation (create a soft edge)
         if ($extension == 'png') {
-            // For PNG, we'll keep transparency
             $png_filename = pathinfo($destination, PATHINFO_FILENAME) . '.png';
             $png_file = dirname($destination) . '/' . $png_filename;
-            imagepng($new_image, $png_file, 9); // 9 is max compression for PNG
+            imagepng($new_image, $png_file, 9);
             $final_filename = $png_filename;
         } else {
-            // For other formats, save as compressed JPEG
             $jpeg_filename = pathinfo($destination, PATHINFO_FILENAME) . '.jpg';
             $jpeg_file = dirname($destination) . '/' . $jpeg_filename;
             imagejpeg($new_image, $jpeg_file, $quality);
             $final_filename = $jpeg_filename;
         }
         
-        // Clean up
         imagedestroy($image);
         imagedestroy($new_image);
         
@@ -257,7 +228,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $error = "Please select a valid class.";
         }
         
-        // Handle profile picture upload
         $profile_picture = null;
         if (isset($_FILES['profile_picture']) && $_FILES['profile_picture']['error'] == 0) {
             $upload_result = uploadProfilePicture($_FILES['profile_picture']);
@@ -309,17 +279,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $error = "Please select a valid class.";
         }
         
-        // Get current profile picture
         $stmt = $pdo->prepare("SELECT profile_picture FROM officers WHERE id = ?");
         $stmt->execute([$id]);
         $current_picture = $stmt->fetchColumn();
         $profile_picture = $current_picture;
         
-        // Handle new profile picture upload
         if (isset($_FILES['profile_picture']) && $_FILES['profile_picture']['error'] == 0) {
             $upload_result = uploadProfilePicture($_FILES['profile_picture']);
             if ($upload_result['success']) {
-                // Delete old picture if exists
                 if ($current_picture && file_exists("../uploads/officers/" . $current_picture)) {
                     unlink("../uploads/officers/" . $current_picture);
                 }
@@ -356,7 +323,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $reason = isset($_POST['archive_reason']) ? sanitize_input($_POST['archive_reason']) : '';
         
         $stmt = $pdo->prepare("UPDATE officers SET 
-            is_archived = TRUE, 
+            is_archived = 1, 
             archived_at = NOW(), 
             archived_by = ?, 
             archive_reason = ? 
@@ -368,6 +335,165 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $_SESSION['error'] = "Failed to archive officer.";
         }
         header('Location: officers.php');
+        exit();
+    }
+    
+    // Bulk Archive
+    elseif (isset($_POST['bulk_archive'])) {
+        $ids = isset($_POST['selected_ids']) ? explode(',', $_POST['selected_ids']) : [];
+        $reason = isset($_POST['bulk_archive_reason']) ? sanitize_input($_POST['bulk_archive_reason']) : 'Bulk archive operation';
+        $success_count = 0;
+        $fail_count = 0;
+        
+        if (!empty($ids)) {
+            $placeholders = implode(',', array_fill(0, count($ids), '?'));
+            $params = array_merge([$_SESSION['admin_id'], $reason], $ids);
+            
+            $stmt = $pdo->prepare("UPDATE officers SET 
+                is_archived = 1, 
+                archived_at = NOW(), 
+                archived_by = ?, 
+                archive_reason = ? 
+                WHERE id IN ($placeholders)");
+            
+            if ($stmt->execute($params)) {
+                $success_count = $stmt->rowCount();
+                $fail_count = count($ids) - $success_count;
+                
+                if ($success_count > 0) {
+                    $_SESSION['message'] = "$success_count officer(s) archived successfully. $fail_count failed.";
+                } else {
+                    $_SESSION['error'] = "Failed to archive officers.";
+                }
+            } else {
+                $_SESSION['error'] = "Failed to archive officers.";
+            }
+        } else {
+            $_SESSION['error'] = "No officers selected.";
+        }
+        
+        header('Location: officers.php?action=archive');
+        exit();
+    }
+    
+    // Restore Officer
+    elseif (isset($_POST['restore_officer'])) {
+        $id = $_POST['id'];
+        
+        $stmt = $pdo->prepare("UPDATE officers SET 
+            is_archived = 0, 
+            archived_at = NULL, 
+            archived_by = NULL, 
+            archive_reason = NULL
+            WHERE id = ?");
+        
+        if ($stmt->execute([$id])) {
+            $_SESSION['message'] = "Officer restored successfully!";
+        } else {
+            $_SESSION['error'] = "Failed to restore officer.";
+        }
+        header('Location: officers.php?action=archive');
+        exit();
+    }
+    
+    // Bulk Restore
+    elseif (isset($_POST['bulk_restore'])) {
+        $ids = isset($_POST['selected_ids']) ? explode(',', $_POST['selected_ids']) : [];
+        $success_count = 0;
+        $fail_count = 0;
+        
+        if (!empty($ids)) {
+            $placeholders = implode(',', array_fill(0, count($ids), '?'));
+            
+            $stmt = $pdo->prepare("UPDATE officers SET 
+                is_archived = 0, 
+                archived_at = NULL, 
+                archived_by = NULL, 
+                archive_reason = NULL
+                WHERE id IN ($placeholders)");
+            
+            if ($stmt->execute($ids)) {
+                $success_count = $stmt->rowCount();
+                $fail_count = count($ids) - $success_count;
+                
+                if ($success_count > 0) {
+                    $_SESSION['message'] = "$success_count officer(s) restored successfully. $fail_count failed.";
+                } else {
+                    $_SESSION['error'] = "Failed to restore officers.";
+                }
+            } else {
+                $_SESSION['error'] = "Failed to restore officers.";
+            }
+        } else {
+            $_SESSION['error'] = "No officers selected.";
+        }
+        
+        header('Location: officers.php?action=archive');
+        exit();
+    }
+    
+    // Delete Officer (Permanent)
+    elseif (isset($_POST['delete_officer'])) {
+        $id = $_POST['id'];
+        
+        // Get profile picture to delete
+        $stmt = $pdo->prepare("SELECT profile_picture FROM officers WHERE id = ?");
+        $stmt->execute([$id]);
+        $picture = $stmt->fetchColumn();
+        
+        if ($picture && file_exists("../uploads/officers/" . $picture)) {
+            unlink("../uploads/officers/" . $picture);
+        }
+        
+        $stmt = $pdo->prepare("DELETE FROM officers WHERE id = ?");
+        
+        if ($stmt->execute([$id])) {
+            $_SESSION['message'] = "Officer permanently deleted!";
+        } else {
+            $_SESSION['error'] = "Failed to delete officer.";
+        }
+        header('Location: officers.php?action=archive');
+        exit();
+    }
+    
+    // Bulk Delete (Permanent)
+    elseif (isset($_POST['bulk_delete'])) {
+        $ids = isset($_POST['selected_ids']) ? explode(',', $_POST['selected_ids']) : [];
+        $success_count = 0;
+        $fail_count = 0;
+        
+        if (!empty($ids)) {
+            // Get all profile pictures to delete
+            $placeholders = implode(',', array_fill(0, count($ids), '?'));
+            $stmt = $pdo->prepare("SELECT profile_picture FROM officers WHERE id IN ($placeholders)");
+            $stmt->execute($ids);
+            $pictures = $stmt->fetchAll(PDO::FETCH_COLUMN);
+            
+            foreach ($pictures as $picture) {
+                if ($picture && file_exists("../uploads/officers/" . $picture)) {
+                    unlink("../uploads/officers/" . $picture);
+                }
+            }
+            
+            // Delete officers
+            $stmt = $pdo->prepare("DELETE FROM officers WHERE id IN ($placeholders)");
+            if ($stmt->execute($ids)) {
+                $success_count = $stmt->rowCount();
+                $fail_count = count($ids) - $success_count;
+                
+                if ($success_count > 0) {
+                    $_SESSION['message'] = "$success_count officer(s) permanently deleted. $fail_count failed.";
+                } else {
+                    $_SESSION['error'] = "Failed to delete officers.";
+                }
+            } else {
+                $_SESSION['error'] = "Failed to delete officers.";
+            }
+        } else {
+            $_SESSION['error'] = "No officers selected.";
+        }
+        
+        header('Location: officers.php?action=archive');
         exit();
     }
     
@@ -396,7 +522,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 // Get officer for editing
 $officer = null;
 if ($action === 'edit' && isset($_GET['id'])) {
-    $stmt = $pdo->prepare("SELECT * FROM officers WHERE id = ? AND is_archived = FALSE");
+    $stmt = $pdo->prepare("SELECT * FROM officers WHERE id = ? AND is_archived = 0");
     $stmt->execute([$_GET['id']]);
     $officer = $stmt->fetch();
     if (!$officer) {
@@ -408,7 +534,7 @@ if ($action === 'edit' && isset($_GET['id'])) {
 // Get officer for viewing
 $view_officer = null;
 if ($action === 'view' && isset($_GET['id'])) {
-    $stmt = $pdo->prepare("SELECT * FROM officers WHERE id = ? AND is_archived = FALSE");
+    $stmt = $pdo->prepare("SELECT * FROM officers WHERE id = ? AND is_archived = 0");
     $stmt->execute([$_GET['id']]);
     $view_officer = $stmt->fetch();
     if (!$view_officer) {
@@ -416,6 +542,16 @@ if ($action === 'view' && isset($_GET['id'])) {
         $error = "Officer not found.";
     }
 }
+
+// Get archive statistics
+$archive_stats = $pdo->query("
+    SELECT 
+        COUNT(*) as total_archived,
+        COUNT(CASE WHEN DATE(archived_at) = CURDATE() THEN 1 END) as archived_today,
+        COUNT(CASE WHEN archived_at >= DATE_SUB(NOW(), INTERVAL 7 DAY) THEN 1 END) as archived_week
+    FROM officers 
+    WHERE is_archived = 1
+")->fetch();
 ?>
 
 <!DOCTYPE html>
@@ -754,6 +890,18 @@ if ($action === 'view' && isset($_GET['id'])) {
             border-color: var(--accent-bronze);
         }
         
+        .action-btn.restore:hover {
+            background: var(--accent-green);
+            color: white;
+            border-color: var(--accent-green);
+        }
+        
+        .action-btn.delete:hover {
+            background: var(--accent-red);
+            color: white;
+            border-color: var(--accent-red);
+        }
+        
         .drag-handle {
             cursor: move;
             cursor: grab;
@@ -961,6 +1109,88 @@ if ($action === 'view' && isset($_GET['id'])) {
             width: 0%;
             transition: width 0.3s ease;
         }
+        
+        .archive-badge {
+            position: absolute;
+            top: 10px;
+            right: 10px;
+            background: rgba(229, 62, 62, 0.9);
+            color: white;
+            padding: 4px 8px;
+            border-radius: 4px;
+            font-size: 11px;
+            font-weight: 600;
+            z-index: 20;
+            display: flex;
+            align-items: center;
+            gap: 4px;
+            backdrop-filter: blur(4px);
+        }
+        
+        .bulk-selector {
+            background: white;
+            border: 2px solid #e2e8f0;
+            border-radius: 8px;
+            padding: 12px;
+            margin-bottom: 16px;
+        }
+        
+        .bulk-actions-bar {
+            position: fixed;
+            bottom: 0;
+            left: 256px;
+            right: 0;
+            background: white;
+            border-top: 2px solid #e2e8f0;
+            padding: 16px 32px;
+            transform: translateY(100%);
+            transition: transform 0.3s ease;
+            z-index: 40;
+            box-shadow: 0 -4px 12px rgba(0, 0, 0, 0.1);
+        }
+        
+        .bulk-actions-bar.show {
+            transform: translateY(0);
+        }
+        
+        .bulk-actions-bar .content {
+            max-width: 1400px;
+            margin: 0 auto;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+        
+        .selection-indicator {
+            background: var(--primary-military);
+            color: white;
+            padding: 8px 16px;
+            border-radius: 8px;
+            font-weight: 600;
+        }
+        
+        .tab-button {
+            padding: 12px 24px;
+            font-weight: 600;
+            border-radius: 8px;
+            transition: all 0.2s;
+        }
+        
+        .tab-button.active {
+            background: var(--primary-military);
+            color: white;
+        }
+        
+        .tab-button:not(.active) {
+            background: white;
+            color: var(--primary-military);
+            border: 2px solid var(--primary-military);
+        }
+        
+        .tab-button:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
+        }
     </style>
 </head>
 <body class="bg-gray-50">
@@ -996,7 +1226,7 @@ if ($action === 'view' && isset($_GET['id'])) {
                         $stats = $pdo->query("
                             SELECT COUNT(*) as total
                             FROM officers
-                            WHERE is_archived = FALSE
+                            WHERE is_archived = 0
                         ")->fetch();
                         ?>
                         <div class="flex flex-col sm:flex-row sm:items-center gap-3">
@@ -1016,6 +1246,24 @@ if ($action === 'view' && isset($_GET['id'])) {
                                 <span>Add New Officer</span>
                             </a>
                         </div>
+                    <?php elseif ($action === 'archive'): ?>
+                        <div class="flex flex-col sm:flex-row sm:items-center gap-3">
+                            <div class="stats-card">
+                                <div class="flex items-center gap-3">
+                                    <div class="w-10 h-10 rounded-full bg-amber-100 flex items-center justify-center">
+                                        <i class="fas fa-archive text-amber-600"></i>
+                                    </div>
+                                    <div>
+                                        <p class="text-xs font-semibold text-gray-500 uppercase tracking-wider">Archived</p>
+                                        <p class="text-2xl font-bold text-amber-600 leading-none mt-1"><?php echo $archive_stats['total_archived']; ?></p>
+                                    </div>
+                                </div>
+                            </div>
+                            <a href="officers.php" class="military-btn flex items-center gap-2 bg-gray-700 hover:bg-gray-800">
+                                <i class="fas fa-arrow-left"></i>
+                                <span>Back to Active</span>
+                            </a>
+                        </div>
                     <?php elseif ($action === 'view'): ?>
                         <a href="officers.php" class="military-btn flex items-center gap-2 bg-gray-700 hover:bg-gray-800">
                             <i class="fas fa-arrow-left"></i>
@@ -1029,6 +1277,14 @@ if ($action === 'view' && isset($_GET['id'])) {
                     <?php endif; ?>
                 </div>
             </div>
+            
+            <!-- Tab Navigation -->
+            <?php if ($action === 'list'): ?>
+            <div class="flex gap-4 mt-6">
+                <a href="officers.php" class="tab-button active">Active Officers</a>
+                <a href="?action=archive" class="tab-button">Archive (<?php echo $archive_stats['total_archived']; ?>)</a>
+            </div>
+            <?php endif; ?>
         </header>
         
         <main class="px-8 pb-8">
@@ -1481,8 +1737,232 @@ if ($action === 'view' && isset($_GET['id'])) {
                     </div>
                 </div>
             
-            <!-- Officers Grid View -->
+            <!-- Archive View -->
+            <?php elseif ($action === 'archive'): ?>
+                <!-- Archive Statistics -->
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-6 mb-6">
+                    <div class="stats-card">
+                        <div class="flex items-center gap-4">
+                            <div class="w-12 h-12 rounded-full bg-amber-100 flex items-center justify-center">
+                                <i class="fas fa-archive text-amber-600 text-xl"></i>
+                            </div>
+                            <div>
+                                <p class="text-sm text-gray-600">Total Archived</p>
+                                <p class="text-2xl font-bold text-amber-600"><?php echo $archive_stats['total_archived']; ?></p>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <div class="stats-card">
+                        <div class="flex items-center gap-4">
+                            <div class="w-12 h-12 rounded-full bg-blue-100 flex items-center justify-center">
+                                <i class="fas fa-calendar-day text-blue-600 text-xl"></i>
+                            </div>
+                            <div>
+                                <p class="text-sm text-gray-600">Archived Today</p>
+                                <p class="text-2xl font-bold text-blue-600"><?php echo $archive_stats['archived_today']; ?></p>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <div class="stats-card">
+                        <div class="flex items-center gap-4">
+                            <div class="w-12 h-12 rounded-full bg-purple-100 flex items-center justify-center">
+                                <i class="fas fa-calendar-week text-purple-600 text-xl"></i>
+                            </div>
+                            <div>
+                                <p class="text-sm text-gray-600">This Week</p>
+                                <p class="text-2xl font-bold text-purple-600"><?php echo $archive_stats['archived_week']; ?></p>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                
+                <!-- Bulk Actions Bar -->
+                <div id="bulkActionsBar" class="bulk-actions-bar">
+                    <div class="content">
+                        <div class="flex items-center gap-4">
+                            <span class="selection-indicator" id="selectedCount">0 selected</span>
+                            <div class="flex gap-2">
+                                <button onclick="bulkRestore()" class="military-btn bg-green-600 hover:bg-green-700 flex items-center gap-2">
+                                    <i class="fas fa-undo-alt"></i>
+                                    Restore Selected
+                                </button>
+                                <button onclick="showBulkDeleteModal()" class="military-btn bg-red-600 hover:bg-red-700 flex items-center gap-2">
+                                    <i class="fas fa-trash-alt"></i>
+                                    Delete Selected
+                                </button>
+                            </div>
+                        </div>
+                        <button onclick="clearSelection()" class="text-gray-600 hover:text-gray-800">
+                            <i class="fas fa-times"></i>
+                        </button>
+                    </div>
+                </div>
+                
+                <!-- Bulk Selector -->
+                <div class="bulk-selector flex items-center gap-4">
+                    <label class="flex items-center gap-2">
+                        <input type="checkbox" id="selectAll" onchange="toggleSelectAll()" class="w-5 h-5 rounded border-gray-300 text-blue-600 focus:ring-blue-500">
+                        <span class="text-sm font-medium text-gray-700">Select All</span>
+                    </label>
+                    <span class="text-sm text-gray-500" id="selectedCountText">0 items selected</span>
+                </div>
+                
+                <!-- Search and Filter -->
+                <div class="glass-card rounded-xl p-6 mb-6">
+                    <div class="flex flex-col md:flex-row gap-4">
+                        <div class="flex-1">
+                            <input type="text" id="searchInput" placeholder="Search archived officers by name, rank, position, or reason..." 
+                                   class="w-full px-4 py-3 border-2 border-gray-200 rounded-lg focus:border-blue-500 focus:ring-2 focus:ring-blue-200 transition-all">
+                        </div>
+                        <div>
+                            <button onclick="resetFilters()" class="px-4 py-3 border-2 border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 transition-colors">
+                                <i class="fas fa-redo"></i>
+                            </button>
+                        </div>
+                    </div>
+                </div>
+                
+                <!-- Archived Officers Grid -->
+                <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6" id="officersGrid">
+                    <?php
+                    // Fixed query using admins table with username column
+                    $stmt = $pdo->query("
+                        SELECT o.*, 
+                               a.username as archived_by_name
+                        FROM officers o
+                        LEFT JOIN admins a ON o.archived_by = a.id
+                        WHERE o.is_archived = 1 
+                        ORDER BY o.archived_at DESC
+                    ");
+                    $archived_officers = $stmt->fetchAll();
+                    
+                    if (empty($archived_officers)): ?>
+                        <div class="col-span-full text-center py-12">
+                            <div class="mx-auto w-24 h-24 mb-4 rounded-full bg-gradient-to-br from-gray-100 to-gray-200 flex items-center justify-center">
+                                <i class="fas fa-archive text-gray-400 text-3xl"></i>
+                            </div>
+                            <h3 class="text-lg font-semibold text-gray-700 mb-2">No Archived Officers</h3>
+                            <p class="text-gray-500 max-w-md mx-auto">
+                                The archive is empty. Archived officers will appear here.
+                            </p>
+                        </div>
+                    <?php else: ?>
+                        <?php foreach ($archived_officers as $officer): 
+                            $formatted_name = formatOfficerName($officer['name'], $officer['rank'], $officer['class'] ?? '');
+                        ?>
+                            <div class="officer-card animate-fade-in relative" data-id="<?php echo $officer['id']; ?>" data-name="<?php echo strtolower($officer['name']); ?>" data-rank="<?php echo strtolower($officer['rank']); ?>" data-position="<?php echo strtolower($officer['position']); ?>">
+                                <div class="archive-badge">
+                                    <i class="fas fa-archive"></i>
+                                    Archived
+                                </div>
+                                
+                                <div class="absolute top-10 left-2 z-20">
+                                    <input type="checkbox" class="item-checkbox w-4 h-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500" 
+                                           value="<?php echo $officer['id']; ?>" onchange="updateSelection()">
+                                </div>
+                                
+                                <!-- Header with gradient background -->
+                                <div class="card-header-bg"></div>
+                                
+                                <!-- Profile Image - Circular -->
+                                <div class="profile-image-container <?php echo (!$officer['profile_picture'] || !file_exists("../uploads/officers/" . $officer['profile_picture'])) ? 'default-bg' : ''; ?>">
+                                    <?php if ($officer['profile_picture'] && file_exists("../uploads/officers/" . $officer['profile_picture'])): ?>
+                                        <img src="../uploads/officers/<?php echo htmlspecialchars($officer['profile_picture']); ?>" 
+                                             alt="Profile" class="profile-image">
+                                    <?php endif; ?>
+                                </div>
+                                
+                                <!-- Content with Formatted Name -->
+                                <div class="card-content">
+                                    <div class="name-title">
+                                        <h3 class="formatted-name"><?php echo htmlspecialchars($formatted_name); ?></h3>
+                                    </div>
+                                    
+                                    <!-- Position -->
+                                    <div class="text-center mb-3">
+                                        <span class="text-xs font-medium text-gray-500">POSITION</span>
+                                        <p class="text-sm font-semibold text-gray-800"><?php echo htmlspecialchars($officer['position']); ?></p>
+                                    </div>
+                                    
+                                    <!-- Archive Info -->
+                                    <div class="info-grid">
+                                        <div class="info-item">
+                                            <i class="fas fa-calendar-alt info-icon text-amber-600"></i>
+                                            <div class="info-content">
+                                                <div class="info-label">ARCHIVED ON</div>
+                                                <div class="info-value"><?php echo date('M d, Y', strtotime($officer['archived_at'])); ?></div>
+                                            </div>
+                                        </div>
+                                        
+                                        <?php if ($officer['archive_reason']): ?>
+                                        <div class="info-item">
+                                            <i class="fas fa-comment info-icon text-gray-600"></i>
+                                            <div class="info-content">
+                                                <div class="info-label">REASON</div>
+                                                <div class="info-value"><?php echo htmlspecialchars($officer['archive_reason']); ?></div>
+                                            </div>
+                                        </div>
+                                        <?php endif; ?>
+                                        
+                                        <div class="info-item">
+                                            <i class="fas fa-user-shield info-icon text-blue-600"></i>
+                                            <div class="info-content">
+                                                <div class="info-label">ARCHIVED BY</div>
+                                                <div class="info-value"><?php echo htmlspecialchars($officer['archived_by_name'] ?? 'Unknown'); ?></div>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                                
+                                <!-- Footer -->
+                                <div class="card-footer">
+                                    <div class="flex gap-2">
+                                        <button onclick="confirmRestore(<?php echo $officer['id']; ?>, '<?php echo htmlspecialchars(addslashes($officer['name'])); ?>')" 
+                                                class="action-btn restore" title="Restore">
+                                            <i class="fas fa-undo-alt"></i>
+                                        </button>
+                                        <button onclick="confirmDelete(<?php echo $officer['id']; ?>, '<?php echo htmlspecialchars(addslashes($officer['name'])); ?>')" 
+                                                class="action-btn delete" title="Delete Permanently">
+                                            <i class="fas fa-trash-alt"></i>
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                        <?php endforeach; ?>
+                    <?php endif; ?>
+                </div>
+            
+            <!-- Officers Grid View (Active) -->
             <?php else: ?>
+                <!-- Bulk Actions Bar for Active -->
+                <div id="bulkActionsBar" class="bulk-actions-bar">
+                    <div class="content">
+                        <div class="flex items-center gap-4">
+                            <span class="selection-indicator" id="selectedCount">0 selected</span>
+                            <div class="flex gap-2">
+                                <button onclick="showBulkArchiveModal()" class="military-btn bg-amber-600 hover:bg-amber-700 flex items-center gap-2">
+                                    <i class="fas fa-archive"></i>
+                                    Archive Selected
+                                </button>
+                            </div>
+                        </div>
+                        <button onclick="clearSelection()" class="text-gray-600 hover:text-gray-800">
+                            <i class="fas fa-times"></i>
+                        </button>
+                    </div>
+                </div>
+                
+                <!-- Bulk Selector for Active -->
+                <div class="bulk-selector flex items-center gap-4 mb-4">
+                    <label class="flex items-center gap-2">
+                        <input type="checkbox" id="selectAll" onchange="toggleSelectAll()" class="w-5 h-5 rounded border-gray-300 text-blue-600 focus:ring-blue-500">
+                        <span class="text-sm font-medium text-gray-700">Select All</span>
+                    </label>
+                    <span class="text-sm text-gray-500" id="selectedCountText">0 items selected</span>
+                </div>
+                
                 <!-- Search and Filter -->
                 <div class="glass-card rounded-xl p-6 mb-6">
                     <div class="flex flex-col md:flex-row gap-4">
@@ -1501,7 +1981,7 @@ if ($action === 'view' && isset($_GET['id'])) {
                 <!-- Officers Grid -->
                 <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6" id="officersGrid">
                     <?php
-                    $stmt = $pdo->query("SELECT * FROM officers WHERE is_archived = FALSE ORDER BY order_number ASC, name ASC");
+                    $stmt = $pdo->query("SELECT * FROM officers WHERE is_archived = 0 ORDER BY order_number ASC, name ASC");
                     $officers = $stmt->fetchAll();
                     
                     if (empty($officers)): ?>
@@ -1522,7 +2002,12 @@ if ($action === 'view' && isset($_GET['id'])) {
                         <?php foreach ($officers as $officer): 
                             $formatted_name = formatOfficerName($officer['name'], $officer['rank'], $officer['class'] ?? '');
                         ?>
-                            <div class="officer-card animate-fade-in" data-name="<?php echo strtolower($officer['name']); ?>" data-rank="<?php echo strtolower($officer['rank']); ?>" data-position="<?php echo strtolower($officer['position']); ?>" data-class="<?php echo strtolower($officer['class'] ?? ''); ?>">
+                            <div class="officer-card animate-fade-in" data-id="<?php echo $officer['id']; ?>" data-name="<?php echo strtolower($officer['name']); ?>" data-rank="<?php echo strtolower($officer['rank']); ?>" data-position="<?php echo strtolower($officer['position']); ?>" data-class="<?php echo strtolower($officer['class'] ?? ''); ?>">
+                                <div class="absolute top-10 left-2 z-20">
+                                    <input type="checkbox" class="item-checkbox w-4 h-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500" 
+                                           value="<?php echo $officer['id']; ?>" onchange="updateSelection()">
+                                </div>
+                                
                                 <!-- Header with gradient background -->
                                 <div class="card-header-bg"></div>
                                 
@@ -1592,7 +2077,6 @@ if ($action === 'view' && isset($_GET['id'])) {
                                             </div>
                                         </div>
                                         <?php endif; ?>
-            
                                     </div>
                                 </div>
                                 
@@ -1661,6 +2145,149 @@ if ($action === 'view' && isset($_GET['id'])) {
                             <button type="submit" 
                                     class="flex-1 px-4 py-3 bg-gradient-to-r from-red-600 to-red-700 text-white rounded-lg hover:from-red-700 hover:to-red-800 transition-colors font-medium">
                                 Archive Officer
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+        </div>
+    </div>
+    
+    <!-- Bulk Archive Modal -->
+    <div id="bulkArchiveModal" class="fixed inset-0 modal-overlay overflow-y-auto h-full w-full hidden z-50">
+        <div class="relative top-20 mx-auto p-5 w-96 modal-content">
+            <div class="bg-white rounded-xl shadow-xl overflow-hidden">
+                <div class="p-6">
+                    <div class="text-center">
+                        <div class="mx-auto flex items-center justify-center h-16 w-16 rounded-full bg-red-100 mb-4">
+                            <i class="fas fa-archive text-red-600 text-2xl"></i>
+                        </div>
+                        <h3 class="text-lg font-semibold text-gray-900 mb-2">Bulk Archive Officers</h3>
+                        <p class="text-sm text-gray-600 mb-6" id="bulkArchiveMessage"></p>
+                    </div>
+                    
+                    <form id="bulkArchiveForm" method="POST" class="space-y-4">
+                        <input type="hidden" name="selected_ids" id="bulkArchiveIds">
+                        <input type="hidden" name="bulk_archive" value="1">
+                        
+                        <div>
+                            <label class="block text-sm font-medium text-gray-700 mb-2">
+                                Reason for Archiving (Optional)
+                            </label>
+                            <textarea name="bulk_archive_reason" id="bulkArchiveReason" rows="3"
+                                      class="input-field w-full text-sm"
+                                      placeholder="Provide a reason for archiving these officers..."></textarea>
+                        </div>
+                        
+                        <div class="flex gap-3 pt-4">
+                            <button type="button" onclick="closeBulkArchiveModal()" 
+                                    class="flex-1 px-4 py-3 border-2 border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 transition-colors font-medium">
+                                Cancel
+                            </button>
+                            <button type="submit" 
+                                    class="flex-1 px-4 py-3 bg-gradient-to-r from-red-600 to-red-700 text-white rounded-lg hover:from-red-700 hover:to-red-800 transition-colors font-medium">
+                                Archive Selected
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+        </div>
+    </div>
+    
+    <!-- Restore Confirmation Modal -->
+    <div id="restoreModal" class="fixed inset-0 modal-overlay overflow-y-auto h-full w-full hidden z-50">
+        <div class="relative top-20 mx-auto p-5 w-96 modal-content">
+            <div class="bg-white rounded-xl shadow-xl overflow-hidden">
+                <div class="p-6">
+                    <div class="text-center">
+                        <div class="mx-auto flex items-center justify-center h-16 w-16 rounded-full bg-green-100 mb-4">
+                            <i class="fas fa-undo-alt text-green-600 text-2xl"></i>
+                        </div>
+                        <h3 class="text-lg font-semibold text-gray-900 mb-2">Restore Officer</h3>
+                        <p class="text-sm text-gray-600 mb-6" id="restoreMessage"></p>
+                    </div>
+                    
+                    <form id="restoreForm" method="POST" class="space-y-4">
+                        <input type="hidden" name="id" id="restoreId">
+                        <input type="hidden" name="restore_officer" value="1">
+                        
+                        <div class="flex gap-3 pt-4">
+                            <button type="button" onclick="closeRestoreModal()" 
+                                    class="flex-1 px-4 py-3 border-2 border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 transition-colors font-medium">
+                                Cancel
+                            </button>
+                            <button type="submit" 
+                                    class="flex-1 px-4 py-3 bg-gradient-to-r from-green-600 to-green-700 text-white rounded-lg hover:from-green-700 hover:to-green-800 transition-colors font-medium">
+                                Restore Officer
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+        </div>
+    </div>
+    
+    <!-- Delete Confirmation Modal -->
+    <div id="deleteModal" class="fixed inset-0 modal-overlay overflow-y-auto h-full w-full hidden z-50">
+        <div class="relative top-20 mx-auto p-5 w-96 modal-content">
+            <div class="bg-white rounded-xl shadow-xl overflow-hidden">
+                <div class="p-6">
+                    <div class="text-center">
+                        <div class="mx-auto flex items-center justify-center h-16 w-16 rounded-full bg-red-100 mb-4">
+                            <i class="fas fa-exclamation-triangle text-red-600 text-2xl"></i>
+                        </div>
+                        <h3 class="text-lg font-semibold text-gray-900 mb-2">Permanently Delete Officer</h3>
+                        <p class="text-sm text-gray-600 mb-6" id="deleteMessage"></p>
+                        <p class="text-xs text-red-600 font-semibold">This action cannot be undone!</p>
+                    </div>
+                    
+                    <form id="deleteForm" method="POST" class="space-y-4">
+                        <input type="hidden" name="id" id="deleteId">
+                        <input type="hidden" name="delete_officer" value="1">
+                        
+                        <div class="flex gap-3 pt-4">
+                            <button type="button" onclick="closeDeleteModal()" 
+                                    class="flex-1 px-4 py-3 border-2 border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 transition-colors font-medium">
+                                Cancel
+                            </button>
+                            <button type="submit" 
+                                    class="flex-1 px-4 py-3 bg-gradient-to-r from-red-600 to-red-700 text-white rounded-lg hover:from-red-700 hover:to-red-800 transition-colors font-medium">
+                                Delete Permanently
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+        </div>
+    </div>
+    
+    <!-- Bulk Delete Modal -->
+    <div id="bulkDeleteModal" class="fixed inset-0 modal-overlay overflow-y-auto h-full w-full hidden z-50">
+        <div class="relative top-20 mx-auto p-5 w-96 modal-content">
+            <div class="bg-white rounded-xl shadow-xl overflow-hidden">
+                <div class="p-6">
+                    <div class="text-center">
+                        <div class="mx-auto flex items-center justify-center h-16 w-16 rounded-full bg-red-100 mb-4">
+                            <i class="fas fa-exclamation-triangle text-red-600 text-2xl"></i>
+                        </div>
+                        <h3 class="text-lg font-semibold text-gray-900 mb-2">Bulk Delete Officers</h3>
+                        <p class="text-sm text-gray-600 mb-6" id="bulkDeleteMessage"></p>
+                        <p class="text-xs text-red-600 font-semibold">This action cannot be undone!</p>
+                    </div>
+                    
+                    <form id="bulkDeleteForm" method="POST" class="space-y-4">
+                        <input type="hidden" name="selected_ids" id="bulkDeleteIds">
+                        <input type="hidden" name="bulk_delete" value="1">
+                        
+                        <div class="flex gap-3 pt-4">
+                            <button type="button" onclick="closeBulkDeleteModal()" 
+                                    class="flex-1 px-4 py-3 border-2 border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 transition-colors font-medium">
+                                Cancel
+                            </button>
+                            <button type="submit" 
+                                    class="flex-1 px-4 py-3 bg-gradient-to-r from-red-600 to-red-700 text-white rounded-lg hover:from-red-700 hover:to-red-800 transition-colors font-medium">
+                                Delete Selected
                             </button>
                         </div>
                     </form>
@@ -1873,6 +2500,161 @@ if ($action === 'view' && isset($_GET['id'])) {
             document.getElementById('archiveModal').classList.add('hidden');
         }
         
+        // Restore modal functions
+        function confirmRestore(id, name) {
+            document.getElementById('restoreId').value = id;
+            document.getElementById('restoreMessage').innerHTML = 
+                `Are you sure you want to restore <strong>${name}</strong>? This will move them back to the active directory.`;
+            document.getElementById('restoreModal').classList.remove('hidden');
+        }
+        
+        function closeRestoreModal() {
+            document.getElementById('restoreModal').classList.add('hidden');
+        }
+        
+        // Delete modal functions
+        function confirmDelete(id, name) {
+            document.getElementById('deleteId').value = id;
+            document.getElementById('deleteMessage').innerHTML = 
+                `Are you sure you want to permanently delete <strong>${name}</strong>?`;
+            document.getElementById('deleteModal').classList.remove('hidden');
+        }
+        
+        function closeDeleteModal() {
+            document.getElementById('deleteModal').classList.add('hidden');
+        }
+        
+        // Bulk selection functions
+        let selectedItems = new Set();
+        
+        function toggleSelectAll() {
+            const selectAll = document.getElementById('selectAll');
+            const checkboxes = document.querySelectorAll('.item-checkbox');
+            
+            checkboxes.forEach(checkbox => {
+                checkbox.checked = selectAll.checked;
+                if (selectAll.checked) {
+                    selectedItems.add(checkbox.value);
+                } else {
+                    selectedItems.delete(checkbox.value);
+                }
+            });
+            
+            updateSelection();
+        }
+        
+        function updateSelection() {
+            const checkboxes = document.querySelectorAll('.item-checkbox');
+            const selectAll = document.getElementById('selectAll');
+            const selectedCount = document.getElementById('selectedCount');
+            const selectedCountText = document.getElementById('selectedCountText');
+            
+            selectedItems.clear();
+            checkboxes.forEach(checkbox => {
+                if (checkbox.checked) {
+                    selectedItems.add(checkbox.value);
+                }
+            });
+            
+            const count = selectedItems.size;
+            selectAll.checked = count === checkboxes.length && checkboxes.length > 0;
+            
+            if (selectedCount) {
+                selectedCount.innerHTML = `${count} selected`;
+            }
+            
+            if (selectedCountText) {
+                selectedCountText.innerHTML = `${count} item${count !== 1 ? 's' : ''} selected`;
+            }
+            
+            // Show/hide bulk actions bar
+            const bulkBar = document.getElementById('bulkActionsBar');
+            if (bulkBar) {
+                if (count > 0) {
+                    bulkBar.classList.add('show');
+                } else {
+                    bulkBar.classList.remove('show');
+                }
+            }
+        }
+        
+        function clearSelection() {
+            selectedItems.clear();
+            const checkboxes = document.querySelectorAll('.item-checkbox');
+            checkboxes.forEach(checkbox => {
+                checkbox.checked = false;
+            });
+            
+            const selectAll = document.getElementById('selectAll');
+            if (selectAll) {
+                selectAll.checked = false;
+            }
+            
+            updateSelection();
+        }
+        
+        // Bulk archive functions
+        function showBulkArchiveModal() {
+            if (selectedItems.size === 0) {
+                showToast('No items selected', 'warning');
+                return;
+            }
+            
+            document.getElementById('bulkArchiveIds').value = Array.from(selectedItems).join(',');
+            document.getElementById('bulkArchiveMessage').innerHTML = 
+                `Are you sure you want to archive <strong>${selectedItems.size}</strong> selected officer(s)?`;
+            document.getElementById('bulkArchiveModal').classList.remove('hidden');
+        }
+        
+        function closeBulkArchiveModal() {
+            document.getElementById('bulkArchiveModal').classList.add('hidden');
+            document.getElementById('bulkArchiveForm').reset();
+        }
+        
+        // Bulk restore function
+        function bulkRestore() {
+            if (selectedItems.size === 0) {
+                showToast('No items selected', 'warning');
+                return;
+            }
+            
+            const form = document.createElement('form');
+            form.method = 'POST';
+            form.action = '';
+            
+            const idsInput = document.createElement('input');
+            idsInput.type = 'hidden';
+            idsInput.name = 'selected_ids';
+            idsInput.value = Array.from(selectedItems).join(',');
+            
+            const actionInput = document.createElement('input');
+            actionInput.type = 'hidden';
+            actionInput.name = 'bulk_restore';
+            actionInput.value = '1';
+            
+            form.appendChild(idsInput);
+            form.appendChild(actionInput);
+            document.body.appendChild(form);
+            form.submit();
+        }
+        
+        // Bulk delete functions
+        function showBulkDeleteModal() {
+            if (selectedItems.size === 0) {
+                showToast('No items selected', 'warning');
+                return;
+            }
+            
+            document.getElementById('bulkDeleteIds').value = Array.from(selectedItems).join(',');
+            document.getElementById('bulkDeleteMessage').innerHTML = 
+                `Are you sure you want to permanently delete <strong>${selectedItems.size}</strong> selected officer(s)? This action cannot be undone!`;
+            document.getElementById('bulkDeleteModal').classList.remove('hidden');
+        }
+        
+        function closeBulkDeleteModal() {
+            document.getElementById('bulkDeleteModal').classList.add('hidden');
+        }
+        
         // Profile picture preview with compression and background removal
         document.getElementById('profilePicture')?.addEventListener('change', function(e) {
             const file = e.target.files[0];
@@ -1968,10 +2750,18 @@ if ($action === 'view' && isset($_GET['id'])) {
         
         // Close modals when clicking outside
         window.onclick = function(event) {
-            const archiveModal = document.getElementById('archiveModal');
-            if (event.target == archiveModal) {
-                closeArchiveModal();
-            }
+            const modals = ['archiveModal', 'bulkArchiveModal', 'restoreModal', 'deleteModal', 'bulkDeleteModal'];
+            
+            modals.forEach(modalId => {
+                const modal = document.getElementById(modalId);
+                if (event.target == modal) {
+                    if (modalId === 'archiveModal') closeArchiveModal();
+                    if (modalId === 'bulkArchiveModal') closeBulkArchiveModal();
+                    if (modalId === 'restoreModal') closeRestoreModal();
+                    if (modalId === 'deleteModal') closeDeleteModal();
+                    if (modalId === 'bulkDeleteModal') closeBulkDeleteModal();
+                }
+            });
         }
         
         // Initialize animations and validations
@@ -2008,9 +2798,11 @@ if ($action === 'view' && isset($_GET['id'])) {
                 validateContactNumber(contactInput);
             }
             
-            // Add drag and drop reordering
+            // Add drag and drop reordering (only for active list)
             const grid = document.getElementById('officersGrid');
-            if (grid && grid.children.length > 0) {
+            const isArchive = window.location.href.includes('action=archive');
+            
+            if (grid && grid.children.length > 0 && !isArchive) {
                 let draggedItem = null;
                 
                 grid.querySelectorAll('.officer-card').forEach(card => {

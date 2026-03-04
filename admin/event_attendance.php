@@ -210,6 +210,77 @@ function writeAttendanceAudit(
     }
 }
 
+// Function to mark attendance as excused (called from excuse_management.php)
+function markAttendanceExcusedFromExcuse(PDO $pdo, $event_id, $cadet_id, $excuse_id, $admin_id) {
+    $startedTransaction = false;
+
+    try {
+        // Begin transaction only when there is no outer transaction.
+        if (!$pdo->inTransaction()) {
+            $pdo->beginTransaction();
+            $startedTransaction = true;
+        }
+
+        // Check if event exists and is not deleted
+        $event_stmt = $pdo->prepare("SELECT id FROM events WHERE id = ? AND deleted_at IS NULL");
+        $event_stmt->execute([$event_id]);
+        if (!$event_stmt->fetch()) {
+            throw new Exception("Event not found");
+        }
+
+        // Check if attendance summary exists
+        $check_stmt = $pdo->prepare("
+            SELECT id FROM event_attendance_summary
+            WHERE event_id = ? AND cadet_id = ?
+            FOR UPDATE
+        ");
+        $check_stmt->execute([$event_id, $cadet_id]);
+        $exists = $check_stmt->fetch();
+
+        $current_time = date('Y-m-d H:i:s');
+        $remarks = "Excused via approved excuse request #{$excuse_id} on {$current_time}";
+
+        if ($exists) {
+            // Update existing attendance record
+            $update_stmt = $pdo->prepare("
+                UPDATE event_attendance_summary
+                SET check_in_status = 'excuse',
+                    check_out_status = 'excuse',
+                    is_late_check_in = 0,
+                    is_early_check_out = 0,
+                    remarks = CONCAT(IFNULL(remarks, ''), '; ', ?),
+                    updated_at = NOW()
+                WHERE event_id = ? AND cadet_id = ?
+            ");
+            $update_stmt->execute([$remarks, $event_id, $cadet_id]);
+        } else {
+            // Insert new attendance record
+            $insert_stmt = $pdo->prepare("
+                INSERT INTO event_attendance_summary
+                (event_id, cadet_id, check_in_status, check_out_status, is_late_check_in, is_early_check_out, remarks, updated_at)
+                VALUES (?, ?, 'excuse', 'excuse', 0, 0, ?, NOW())
+            ");
+            $insert_stmt->execute([$event_id, $cadet_id, $remarks]);
+        }
+
+        // Write audit trail using schema-compatible helper.
+        writeAttendanceAudit($pdo, $event_id, $cadet_id, 'excuse', $remarks, 'check_in');
+        writeAttendanceAudit($pdo, $event_id, $cadet_id, 'excuse', $remarks, 'check_out');
+
+        if ($startedTransaction && $pdo->inTransaction()) {
+            $pdo->commit();
+        }
+        return true;
+
+    } catch (Exception $e) {
+        if ($startedTransaction && $pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        error_log("Failed to mark attendance as excused from excuse #{$excuse_id}: " . $e->getMessage());
+        return false;
+    }
+}
+
 // Handle status update for individual cadet - FIXED
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update_attendance'])) {
     $cadet_id = intval($_POST['cadet_id'] ?? 0);
@@ -852,6 +923,8 @@ $attendance_sql = "
         c.username,
         eas.check_in_time,
         eas.check_out_time,
+        eas.check_in_status AS raw_check_in_status,
+        eas.check_out_status AS raw_check_out_status,
         COALESCE(eas.check_in_status, 'absent') as check_in_status,
         COALESCE(eas.check_out_status, 'absent') as check_out_status,
         eas.remarks,
@@ -1646,22 +1719,29 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
                                         </td>
                                         <td class="px-6 py-4">
                                             <?php
-                                            $status_class = 'status-' . $record['check_in_status'];
-                                            $status_icon = [
-                                                'present' => 'fa-check-circle',
-                                                'late' => 'fa-clock',
-                                                'absent' => 'fa-times-circle',
-                                                'excuse' => 'fa-file-excel'
-                                            ][$record['check_in_status']] ?? 'fa-question-circle';
-                                            
-                                            if (!$record['check_in_time']) {
+                                            $check_in_status_value = $record['check_in_status'];
+                                            $check_in_status_is_explicit = $record['raw_check_in_status'] !== null;
+                                            $show_check_in_status = $record['check_in_time']
+                                                || ($check_in_status_is_explicit && in_array($check_in_status_value, ['absent', 'excuse'], true));
+
+                                            $status_label = 'Not Checked';
+                                            if ($show_check_in_status) {
+                                                $status_class = 'status-' . $check_in_status_value;
+                                                $status_icon = [
+                                                    'present' => 'fa-check-circle',
+                                                    'late' => 'fa-clock',
+                                                    'absent' => 'fa-times-circle',
+                                                    'excuse' => 'fa-file-excel'
+                                                ][$check_in_status_value] ?? 'fa-question-circle';
+                                                $status_label = ucfirst($check_in_status_value);
+                                            } else {
                                                 $status_class = 'status-not-checked-in';
                                                 $status_icon = 'fa-user-clock';
                                             }
                                             ?>
                                             <span class="status-badge <?php echo $status_class; ?>">
                                                 <i class="fas <?php echo $status_icon; ?>"></i>
-                                                <?php echo $record['check_in_time'] ? ucfirst($record['check_in_status']) : 'Not Checked'; ?>
+                                                <?php echo $status_label; ?>
                                             </span>
                                             <?php if ($record['is_late_check_in'] && $record['check_in_time']): ?>
                                                 <div class="text-xs text-orange-600 mt-1">Late</div>
@@ -1680,21 +1760,27 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
                                             <?php endif; ?>
                                         </td>
                                         <td class="px-6 py-4">
-                                            <?php if ($record['check_out_time']): ?>
+                                            <?php
+                                            $check_out_status_value = $record['check_out_status'];
+                                            $check_out_status_is_explicit = $record['raw_check_out_status'] !== null;
+                                            $show_check_out_status = $record['check_out_time']
+                                                || ($check_out_status_is_explicit && in_array($check_out_status_value, ['absent', 'excuse'], true));
+                                            ?>
+                                            <?php if ($show_check_out_status): ?>
                                                 <?php
-                                                $out_status_class = 'status-' . $record['check_out_status'];
+                                                $out_status_class = 'status-' . $check_out_status_value;
                                                 $out_status_icon = [
                                                     'present' => 'fa-check-circle',
                                                     'late' => 'fa-clock',
                                                     'absent' => 'fa-times-circle',
                                                     'excuse' => 'fa-file-excel'
-                                                ][$record['check_out_status']] ?? 'fa-question-circle';
+                                                ][$check_out_status_value] ?? 'fa-question-circle';
                                                 ?>
                                                 <span class="status-badge <?php echo $out_status_class; ?>">
                                                     <i class="fas <?php echo $out_status_icon; ?>"></i>
-                                                    <?php echo ucfirst($record['check_out_status']); ?>
+                                                    <?php echo ucfirst($check_out_status_value); ?>
                                                 </span>
-                                                <?php if ($record['is_early_check_out']): ?>
+                                                <?php if ($record['is_early_check_out'] && $record['check_out_time']): ?>
                                                     <div class="text-xs text-purple-600 mt-1">Early</div>
                                                 <?php endif; ?>
                                             <?php else: ?>
@@ -2227,12 +2313,29 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
                 return;
             }
 
+            const checkInStatusText = record.check_in_status
+                ? record.check_in_status.charAt(0).toUpperCase() + record.check_in_status.slice(1)
+                : 'Present';
+            const checkOutStatusText = record.check_out_status
+                ? record.check_out_status.charAt(0).toUpperCase() + record.check_out_status.slice(1)
+                : 'Present';
+
+            const hasExplicitCheckInStatus = record.raw_check_in_status !== null && record.raw_check_in_status !== '';
+            const hasExplicitCheckOutStatus = record.raw_check_out_status !== null && record.raw_check_out_status !== '';
+
+            const showCheckInStatusWithoutTime = !record.check_in_time
+                && hasExplicitCheckInStatus
+                && ['absent', 'excuse'].includes(String(record.check_in_status || '').toLowerCase());
+            const showCheckOutStatusWithoutTime = !record.check_out_time
+                && hasExplicitCheckOutStatus
+                && ['absent', 'excuse'].includes(String(record.check_out_status || '').toLowerCase());
+
             const checkInText = record.check_in_time
-                ? `${record.check_in_status ? record.check_in_status.charAt(0).toUpperCase() + record.check_in_status.slice(1) : 'Present'} (${record.check_in_time})`
-                : 'Not Checked';
+                ? `${checkInStatusText} (${record.check_in_time})`
+                : (showCheckInStatusWithoutTime ? checkInStatusText : 'Not Checked');
             const checkOutText = record.check_out_time
-                ? `${record.check_out_status ? record.check_out_status.charAt(0).toUpperCase() + record.check_out_status.slice(1) : 'Present'} (${record.check_out_time})`
-                : 'Not Checked';
+                ? `${checkOutStatusText} (${record.check_out_time})`
+                : (showCheckOutStatusWithoutTime ? checkOutStatusText : 'Not Checked');
 
             document.getElementById('editCadetId').value = record.cadet_id;
             document.getElementById('editCadetName').textContent = record.first_name + ' ' + record.last_name;

@@ -1,46 +1,55 @@
-// api/get_recent_announcements.php
 <?php
-require_once '../config/database.php';
+// api/get_recent_announcements.php
 header('Content-Type: application/json');
+header('Access-Control-Allow-Origin: *');
+header('Access-Control-Allow-Methods: GET, OPTIONS');
+header('Access-Control-Allow-Headers: Content-Type, Authorization');
 
-// Enable error reporting for debugging
-error_reporting(E_ALL);
-ini_set('display_errors', 1);
+require_once '../config/database.php';
+
+if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
+    http_response_code(200);
+    exit();
+}
+
+if ($_SERVER['REQUEST_METHOD'] !== 'GET') {
+    http_response_code(405);
+    echo json_encode(['success' => false, 'message' => 'Method not allowed']);
+    exit();
+}
+
+$user_type = isset($_GET['user_type']) ? $_GET['user_type'] : null;
+$user_id = isset($_GET['user_id']) ? intval($_GET['user_id']) : 0;
 
 try {
-    $pdo = getDBConnection();
+    $where_clauses = ["a.status = 'published'", "a.announcement_date >= DATE_SUB(CURDATE(), INTERVAL 7 DAY)"];
+    $params = [];
     
-    // Get current date and time
-    $currentDateTime = date('Y-m-d H:i:s');
-    $currentDate = date('Y-m-d');
-    $currentTime = date('H:i:s');
+    // Filter by target audience based on user type
+    if ($user_type === 'cadet') {
+        $where_clauses[] = "(a.target_audience IN ('all', 'cadets', 'both'))";
+    } elseif ($user_type === 'mp') {
+        $where_clauses[] = "(a.target_audience IN ('all', 'mp', 'both'))";
+    }
     
-    // Get recent announcements (last 7 days) that are published
-    $query = "SELECT 
-                a.id,
-                a.title,
-                a.content,
-                a.announcement_date,
-                a.announcement_time,
-                a.end_time,
-                a.location,
-                a.dress_code,
-                a.notes,
-                a.target_audience,
-                a.priority,
-                a.status,
-                a.created_at,
-                a.published_at,
-                a.expires_at,
-                ad.full_name as created_by_name
-              FROM announcements a
-              LEFT JOIN admins ad ON a.created_by = ad.id
-              WHERE a.status = 'published' 
-                AND a.announcement_date >= DATE_SUB(CURDATE(), INTERVAL 7 DAY)
-                AND a.expires_at > :current_datetime
-                AND (a.announcement_date > :current_date 
-                     OR (a.announcement_date = :current_date AND a.end_time > :current_time))
-              ORDER BY 
+    $where_sql = 'WHERE ' . implode(' AND ', $where_clauses);
+    
+    // Get recent announcements with read status if user_id provided
+    if ($user_id > 0 && $user_type) {
+        $sql = "
+            SELECT 
+                a.*,
+                ad.full_name as creator_name,
+                CASE 
+                    WHEN arl.id IS NOT NULL THEN 1 
+                    ELSE 0 
+                END as is_read
+            FROM announcements a
+            LEFT JOIN admins ad ON a.created_by = ad.id
+            LEFT JOIN announcement_read_logs arl ON a.id = arl.announcement_id 
+                AND arl.user_id = ? AND arl.user_type = ?
+            $where_sql
+            ORDER BY 
                 CASE a.priority
                     WHEN 'urgent' THEN 1
                     WHEN 'high' THEN 2
@@ -48,59 +57,72 @@ try {
                     WHEN 'low' THEN 4
                 END,
                 a.announcement_date DESC,
-                a.created_at DESC
-              LIMIT 10";
+                a.announcement_time DESC
+            LIMIT 5
+        ";
+        array_unshift($params, $user_id, $user_type);
+    } else {
+        $sql = "
+            SELECT 
+                a.*,
+                ad.full_name as creator_name
+            FROM announcements a
+            LEFT JOIN admins ad ON a.created_by = ad.id
+            $where_sql
+            ORDER BY 
+                CASE a.priority
+                    WHEN 'urgent' THEN 1
+                    WHEN 'high' THEN 2
+                    WHEN 'medium' THEN 3
+                    WHEN 'low' THEN 4
+                END,
+                a.announcement_date DESC,
+                a.announcement_time DESC
+            LIMIT 5
+        ";
+    }
     
-    $stmt = $pdo->prepare($query);
-    $stmt->execute([
-        ':current_datetime' => $currentDateTime,
-        ':current_date' => $currentDate,
-        ':current_time' => $currentTime
-    ]);
-    
+    $stmt = $pdo->prepare($sql);
+    $stmt->execute($params);
     $announcements = $stmt->fetchAll(PDO::FETCH_ASSOC);
     
-    // Format the data for Flutter
-    $formattedAnnouncements = array_map(function($ann) {
-        return [
-            'id' => $ann['id'],
+    $formatted_announcements = [];
+    foreach ($announcements as $ann) {
+        $announcement_date = new DateTime($ann['announcement_date']);
+        $announcement_time = new DateTime($ann['announcement_time']);
+        $end_time = new DateTime($ann['end_time']);
+        
+        $formatted = [
+            'id' => intval($ann['id']),
             'title' => $ann['title'],
-            'content' => $ann['content'],
+            'content' => substr($ann['content'], 0, 100) . (strlen($ann['content']) > 100 ? '...' : ''),
             'announcement_date' => $ann['announcement_date'],
-            'announcement_time' => $ann['announcement_time'],
-            'end_time' => $ann['end_time'],
-            'location' => $ann['location'],
-            'dress_code' => $ann['dress_code'],
-            'notes' => $ann['notes'],
-            'target_audience' => $ann['target_audience'],
+            'date_formatted' => $announcement_date->format('F j, Y'),
+            'time_formatted' => $announcement_time->format('g:i A') . ' - ' . $end_time->format('g:i A'),
+            'location' => $ann['location'] ?? '',
+            'dress_code' => $ann['dress_code'] ?? '',
             'priority' => $ann['priority'],
-            'status' => $ann['status'],
-            'created_at' => $ann['created_at'],
-            'published_at' => $ann['published_at'],
-            'expires_at' => $ann['expires_at'],
-            'created_by_name' => $ann['created_by_name'] ?? 'Admin',
-            'time_formatted' => date('Hi', strtotime($ann['announcement_time'])) . 'H-' . date('Hi', strtotime($ann['end_time'])) . 'H',
-            'date_formatted' => date('F j, Y', strtotime($ann['announcement_date']))
+            'created_by_name' => $ann['creator_name'] ?? 'Admin',
         ];
-    }, $announcements);
+        
+        if (isset($ann['is_read'])) {
+            $formatted['is_read'] = (bool)$ann['is_read'];
+        }
+        
+        $formatted_announcements[] = $formatted;
+    }
     
     echo json_encode([
         'success' => true,
-        'announcements' => $formattedAnnouncements,
-        'count' => count($formattedAnnouncements)
+        'announcements' => $formatted_announcements
     ]);
     
-} catch (PDOException $e) {
-    http_response_code(500);
-    echo json_encode([
-        'success' => false,
-        'message' => 'Database error: ' . $e->getMessage()
-    ]);
 } catch (Exception $e) {
-    http_response_code(500);
+    error_log("Get Recent Announcements Error: " . $e->getMessage());
     echo json_encode([
         'success' => false,
-        'message' => 'Server error: ' . $e->getMessage()
+        'message' => 'Failed to fetch recent announcements',
+        'announcements' => []
     ]);
 }
 ?>

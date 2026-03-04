@@ -21,8 +21,14 @@ $filter_status = isset($_GET['status']) ? $_GET['status'] : '';
 $filter_search = isset($_GET['search']) ? trim($_GET['search']) : '';
 $is_csv_export = isset($_GET['export']) && $_GET['export'] === 'csv';
 
+// Chart filter - number of events to show
+$chart_events_count = isset($_GET['chart_events']) ? intval($_GET['chart_events']) : 5;
+if (!in_array($chart_events_count, [1, 3, 5])) {
+    $chart_events_count = 5;
+}
+
 // Pagination controls (server-side for large datasets)
-$per_page_options = [25, 50, 100, 200];
+$per_page_options = [25, 50, 100, 200, 500];
 $per_page = isset($_GET['per_page']) ? intval($_GET['per_page']) : 50;
 if (!in_array($per_page, $per_page_options, true)) {
     $per_page = 50;
@@ -282,12 +288,71 @@ $start_record = $total_records > 0 ? ($offset + 1) : 0;
 $end_record = $total_records > 0 ? min($offset + $per_page, $total_records) : 0;
 
 $base_query_params = $_GET;
-unset($base_query_params['page'], $base_query_params['export']);
-$export_query_params = $base_query_params;
+unset($base_query_params['page'], $base_query_params['export'], $base_query_params['per_page']);
+$export_query_params = $_GET;
 $export_query_params['export'] = 'csv';
 $export_url = '?' . http_build_query($export_query_params);
 $pagination_start = max(1, $page - 2);
 $pagination_end = min($total_pages, $page + 2);
+
+// Get per-event attendance data for the chart
+$event_chart_query = "
+    SELECT 
+        e.id,
+        e.event_name,
+        e.event_date,
+        DATE_FORMAT(e.event_date, '%b %d, %Y') as formatted_date,
+        COUNT(DISTINCT c.id) as total_cadets,
+        COUNT(CASE WHEN eas.check_in_time IS NOT NULL THEN 1 END) as check_in_count,
+        COUNT(CASE WHEN eas.check_out_time IS NOT NULL THEN 1 END) as check_out_count,
+        SUM(CASE WHEN eas.check_in_status = 'present' OR eas.check_in_status = 'late' THEN 1 ELSE 0 END) as present_count,
+        SUM(CASE WHEN eas.check_in_status = 'late' THEN 1 ELSE 0 END) as late_count,
+        SUM(CASE WHEN eas.check_in_status IN ('excuse', 'excused') THEN 1 ELSE 0 END) as excuse_count,
+        ROUND(
+            (COUNT(CASE WHEN eas.check_in_time IS NOT NULL THEN 1 END) / COUNT(DISTINCT c.id)) * 100, 
+            1
+        ) as attendance_percentage
+    FROM events e
+    CROSS JOIN cadet_accounts c
+    LEFT JOIN event_attendance_summary eas ON e.id = eas.event_id AND c.id = eas.cadet_id
+    WHERE e.deleted_at IS NULL
+    AND c.is_archived = FALSE
+    AND c.status = 'approved'
+    AND e.event_date <= CURDATE()
+";
+
+$chart_params = [];
+
+if (!empty($filter_platoon)) {
+    $event_chart_query .= " AND c.platoon = :chart_platoon";
+    $chart_params['chart_platoon'] = $filter_platoon;
+}
+
+if (!empty($filter_company)) {
+    $event_chart_query .= " AND c.company = :chart_company";
+    $chart_params['chart_company'] = $filter_company;
+}
+
+if ($filter_cadet > 0) {
+    $event_chart_query .= " AND c.id = :chart_cadet_id";
+    $chart_params['chart_cadet_id'] = $filter_cadet;
+}
+
+$event_chart_query .= "
+    GROUP BY e.id, e.event_name, e.event_date
+    ORDER BY e.event_date DESC
+    LIMIT :limit
+";
+
+$chart_stmt = $pdo->prepare($event_chart_query);
+$chart_stmt->bindValue(':limit', $chart_events_count, PDO::PARAM_INT);
+
+foreach ($chart_params as $key => $value) {
+    $chart_stmt->bindValue(':' . $key, $value, is_int($value) ? PDO::PARAM_INT : PDO::PARAM_STR);
+}
+
+$chart_stmt->execute();
+$event_chart_data = $chart_stmt->fetchAll();
 
 // Stream full filtered dataset as CSV on demand (memory-safe for large exports)
 if ($is_csv_export) {
@@ -525,6 +590,32 @@ $trend_data = $monthly_trend->fetchAll();
             background: #f9fafb;
         }
         
+        .btn-table {
+            background: white;
+            border: 1px solid #e5e7eb;
+            color: #4b5563;
+            padding: 8px 16px;
+            border-radius: 20px;
+            font-size: 13px;
+            font-weight: 500;
+            transition: all 0.2s;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+        }
+        
+        .btn-table:hover {
+            border-color: #3b82f6;
+            background: #f0f9ff;
+            color: #1e40af;
+        }
+        
+        .btn-table.active {
+            background: #3b82f6;
+            border-color: #3b82f6;
+            color: white;
+        }
+        
         .status-badge {
             padding: 4px 12px;
             border-radius: 20px;
@@ -574,7 +665,7 @@ $trend_data = $monthly_trend->fetchAll();
         
         .chart-container {
             position: relative;
-            height: 300px;
+            height: 350px;
             width: 100%;
         }
 
@@ -683,6 +774,163 @@ $trend_data = $monthly_trend->fetchAll();
         
         .filter-tag i {
             color: #64748b;
+        }
+
+        /* Chart card header with filter */
+        .chart-header {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 1rem;
+        }
+
+        .chart-filter-select {
+            border: 2px solid #e5e7eb;
+            border-radius: 20px;
+            padding: 8px 16px;
+            font-size: 13px;
+            font-weight: 500;
+            background-color: white;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+
+        .chart-filter-select:hover {
+            border-color: #3b82f6;
+        }
+
+        .chart-filter-select:focus {
+            outline: none;
+            border-color: #3b82f6;
+            box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.1);
+        }
+
+        /* Tooltip styles */
+        .chart-tooltip {
+            background: rgba(0, 0, 0, 0.8);
+            color: white;
+            padding: 8px 12px;
+            border-radius: 8px;
+            font-size: 12px;
+            pointer-events: none;
+        }
+
+        /* Table controls */
+        .table-controls {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 15px;
+            margin-bottom: 20px;
+        }
+
+        .per-page-selector {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            background: white;
+            padding: 8px 16px;
+            border-radius: 40px;
+            box-shadow: 0 2px 4px rgba(0, 0, 0, 0.05);
+            border: 1px solid #e5e7eb;
+        }
+
+        .per-page-selector span {
+            font-size: 14px;
+            font-weight: 500;
+            color: #4b5563;
+        }
+
+        .per-page-buttons {
+            display: flex;
+            gap: 5px;
+        }
+
+        .page-size-btn {
+            width: 40px;
+            height: 40px;
+            border-radius: 40px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 14px;
+            font-weight: 600;
+            transition: all 0.2s;
+            border: 1px solid #e5e7eb;
+            background: white;
+            color: #4b5563;
+            cursor: pointer;
+        }
+
+        .page-size-btn:hover {
+            border-color: #3b82f6;
+            background: #f0f9ff;
+            color: #1e40af;
+            transform: translateY(-2px);
+        }
+
+        .page-size-btn.active {
+            background: #3b82f6;
+            border-color: #3b82f6;
+            color: white;
+            box-shadow: 0 4px 10px rgba(59, 130, 246, 0.3);
+        }
+
+        .table-stats-badge {
+            background: linear-gradient(135deg, #6366f1 0%, #8b5cf6 100%);
+            color: white;
+            padding: 8px 20px;
+            border-radius: 40px;
+            font-size: 14px;
+            font-weight: 500;
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            box-shadow: 0 4px 10px rgba(99, 102, 241, 0.3);
+        }
+
+        .table-stats-badge i {
+            font-size: 16px;
+        }
+
+        .quick-jump {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .quick-jump-input {
+            width: 70px;
+            border: 1px solid #e5e7eb;
+            border-radius: 30px;
+            padding: 8px 12px;
+            font-size: 14px;
+            text-align: center;
+            transition: all 0.2s;
+        }
+
+        .quick-jump-input:focus {
+            outline: none;
+            border-color: #3b82f6;
+            box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.1);
+        }
+
+        .quick-jump-btn {
+            background: white;
+            border: 1px solid #e5e7eb;
+            border-radius: 30px;
+            padding: 8px 16px;
+            font-size: 13px;
+            font-weight: 500;
+            transition: all 0.2s;
+        }
+
+        .quick-jump-btn:hover {
+            border-color: #3b82f6;
+            background: #f0f9ff;
+            color: #1e40af;
         }
     </style>
 </head>
@@ -858,17 +1106,6 @@ $trend_data = $monthly_trend->fetchAll();
                             <input type="text" name="search" class="filter-input" placeholder="Name, event, platoon..." 
                                    value="<?php echo htmlspecialchars($filter_search); ?>">
                         </div>
-
-                        <div>
-                            <label class="block text-xs font-medium text-gray-600 mb-1">Rows Per Page</label>
-                            <select name="per_page" class="filter-select">
-                                <?php foreach ($per_page_options as $page_size): ?>
-                                    <option value="<?php echo $page_size; ?>" <?php echo $per_page === $page_size ? 'selected' : ''; ?>>
-                                        <?php echo $page_size; ?> rows
-                                    </option>
-                                <?php endforeach; ?>
-                            </select>
-                        </div>
                     </div>
                     
                     <div class="flex justify-end gap-2">
@@ -1007,22 +1244,64 @@ $trend_data = $monthly_trend->fetchAll();
                     </div>
                 </div>
                 
-                <!-- Monthly Trend Chart -->
+                <!-- Event Attendance Chart -->
                 <div class="report-card">
-                    <h3 class="text-lg font-semibold text-gray-900 mb-4">Monthly Attendance Trend</h3>
+                    <div class="chart-header">
+                        <h3 class="text-lg font-semibold text-gray-900">Event Attendance Overview</h3>
+                        <form method="GET" action="" class="flex items-center gap-2">
+                            <?php
+                            // Preserve all existing GET parameters except chart_events
+                            $preserved_params = $_GET;
+                            unset($preserved_params['chart_events']);
+                            foreach ($preserved_params as $key => $value) {
+                                if ($key !== 'chart_events' && $value !== '') {
+                                    echo '<input type="hidden" name="' . htmlspecialchars($key) . '" value="' . htmlspecialchars($value) . '">';
+                                }
+                            }
+                            ?>
+                            <select name="chart_events" class="chart-filter-select" onchange="this.form.submit()">
+                                <option value="1" <?php echo $chart_events_count == 1 ? 'selected' : ''; ?>>Last 1 Event</option>
+                                <option value="3" <?php echo $chart_events_count == 3 ? 'selected' : ''; ?>>Last 3 Events</option>
+                                <option value="5" <?php echo $chart_events_count == 5 ? 'selected' : ''; ?>>Last 5 Events</option>
+                            </select>
+                        </form>
+                    </div>
                     <div class="chart-container">
-                        <canvas id="trendChart"></canvas>
+                        <canvas id="eventChart"></canvas>
                     </div>
                 </div>
             </div>
-            <!-- Detailed Attendance Table -->
+
+            <!-- Detailed Attendance Table with Integrated Per Page Selector -->
             <div class="mb-8">
-                <div class="flex items-center justify-between mb-4">
-                    <h3 class="text-lg font-semibold text-gray-900">Detailed Attendance Records</h3>
-                    <span class="text-sm text-gray-500">
-                        Showing <?php echo number_format($start_record); ?>-<?php echo number_format($end_record); ?>
-                        of <?php echo number_format($total_records); ?> records
-                    </span>
+                <div class="table-controls">
+                    <div class="per-page-selector">
+                        <span><i class="fas fa-table mr-2 text-blue-500"></i>Rows per page:</span>
+                        <div class="per-page-buttons">
+                            <?php foreach ($per_page_options as $size): ?>
+                                <a href="?<?php echo http_build_query(array_merge($_GET, ['per_page' => $size, 'page' => 1])); ?>" 
+                                   class="page-size-btn <?php echo $per_page == $size ? 'active' : ''; ?>">
+                                    <?php echo $size; ?>
+                                </a>
+                            <?php endforeach; ?>
+                        </div>
+                    </div>
+                    
+                    <div class="flex items-center gap-3">
+                        <div class="table-stats-badge">
+                            <i class="fas fa-chart-bar"></i>
+                            <span>Showing <?php echo number_format($start_record); ?>-<?php echo number_format($end_record); ?> of <?php echo number_format($total_records); ?></span>
+                        </div>
+                        
+                        <?php if ($total_pages > 1): ?>
+                        <div class="quick-jump">
+                            <input type="number" id="quickJumpInput" class="quick-jump-input" min="1" max="<?php echo $total_pages; ?>" placeholder="Page">
+                            <button onclick="quickJump()" class="quick-jump-btn">
+                                <i class="fas fa-arrow-right"></i>
+                            </button>
+                        </div>
+                        <?php endif; ?>
+                    </div>
                 </div>
                 
                 <div class="table-container">
@@ -1138,40 +1417,54 @@ $trend_data = $monthly_trend->fetchAll();
                 </div>
 
                 <?php if ($total_pages > 1): ?>
-                <div class="mt-4 flex flex-col gap-3 md:flex-row md:items-center md:justify-between no-print">
-                    <p class="text-sm text-gray-600">
-                        Page <?php echo number_format($page); ?> of <?php echo number_format($total_pages); ?>
-                    </p>
+                <div class="mt-6 flex flex-col md:flex-row items-center justify-between gap-4 no-print">
+                    <div class="flex items-center gap-2 text-sm text-gray-600">
+                        <i class="fas fa-info-circle text-blue-500"></i>
+                        <span>Page <span class="font-semibold"><?php echo $page; ?></span> of <span class="font-semibold"><?php echo $total_pages; ?></span></span>
+                    </div>
+                    
                     <div class="flex flex-wrap items-center gap-2">
                         <?php if ($page > 1): ?>
-                            <a
-                                href="?<?php echo http_build_query(array_merge($base_query_params, ['page' => $page - 1])); ?>"
-                                class="btn-secondary text-sm"
-                            >
-                                Previous
+                            <a href="?<?php echo http_build_query(array_merge($base_query_params, ['per_page' => $per_page, 'page' => 1])); ?>" 
+                               class="btn-table" title="First Page">
+                                <i class="fas fa-angle-double-left"></i>
+                            </a>
+                            <a href="?<?php echo http_build_query(array_merge($base_query_params, ['per_page' => $per_page, 'page' => $page - 1])); ?>" 
+                               class="btn-table">
+                                <i class="fas fa-chevron-left"></i> Prev
                             </a>
                         <?php else: ?>
-                            <span class="btn-secondary text-sm opacity-50 cursor-not-allowed">Previous</span>
+                            <span class="btn-table opacity-50 cursor-not-allowed">
+                                <i class="fas fa-angle-double-left"></i>
+                            </span>
+                            <span class="btn-table opacity-50 cursor-not-allowed">
+                                <i class="fas fa-chevron-left"></i> Prev
+                            </span>
                         <?php endif; ?>
 
                         <?php for ($page_number = $pagination_start; $page_number <= $pagination_end; $page_number++): ?>
-                            <a
-                                href="?<?php echo http_build_query(array_merge($base_query_params, ['page' => $page_number])); ?>"
-                                class="<?php echo $page_number === $page ? 'btn-primary text-sm' : 'btn-secondary text-sm'; ?>"
-                            >
-                                <?php echo number_format($page_number); ?>
+                            <a href="?<?php echo http_build_query(array_merge($base_query_params, ['per_page' => $per_page, 'page' => $page_number])); ?>" 
+                               class="btn-table <?php echo $page_number === $page ? 'active' : ''; ?>">
+                                <?php echo $page_number; ?>
                             </a>
                         <?php endfor; ?>
 
                         <?php if ($page < $total_pages): ?>
-                            <a
-                                href="?<?php echo http_build_query(array_merge($base_query_params, ['page' => $page + 1])); ?>"
-                                class="btn-secondary text-sm"
-                            >
-                                Next
+                            <a href="?<?php echo http_build_query(array_merge($base_query_params, ['per_page' => $per_page, 'page' => $page + 1])); ?>" 
+                               class="btn-table">
+                                Next <i class="fas fa-chevron-right"></i>
+                            </a>
+                            <a href="?<?php echo http_build_query(array_merge($base_query_params, ['per_page' => $per_page, 'page' => $total_pages])); ?>" 
+                               class="btn-table" title="Last Page">
+                                <i class="fas fa-angle-double-right"></i>
                             </a>
                         <?php else: ?>
-                            <span class="btn-secondary text-sm opacity-50 cursor-not-allowed">Next</span>
+                            <span class="btn-table opacity-50 cursor-not-allowed">
+                                Next <i class="fas fa-chevron-right"></i>
+                            </span>
+                            <span class="btn-table opacity-50 cursor-not-allowed">
+                                <i class="fas fa-angle-double-right"></i>
+                            </span>
                         <?php endif; ?>
                     </div>
                 </div>
@@ -1273,60 +1566,78 @@ $trend_data = $monthly_trend->fetchAll();
                 <?php echo $summary_stats['check_out_excuse_count']; ?>
             ]);
             
-            // Monthly Trend Chart
-            const trendCtx = document.getElementById('trendChart').getContext('2d');
-            new Chart(trendCtx, {
-                type: 'line',
+            // Event Attendance Chart
+            const eventCtx = document.getElementById('eventChart').getContext('2d');
+            
+            // Prepare data from PHP
+            const eventLabels = [
+                <?php foreach (array_reverse($event_chart_data) as $event): ?>
+                    '<?php echo addslashes($event['event_name']); ?> (<?php echo $event['formatted_date']; ?>)',
+                <?php endforeach; ?>
+            ];
+            
+            const checkInData = [
+                <?php foreach (array_reverse($event_chart_data) as $event): ?>
+                    <?php echo $event['check_in_count'] ?? 0; ?>,
+                <?php endforeach; ?>
+            ];
+            
+            const checkOutData = [
+                <?php foreach (array_reverse($event_chart_data) as $event): ?>
+                    <?php echo $event['check_out_count'] ?? 0; ?>,
+                <?php endforeach; ?>
+            ];
+            
+            const totalCadetsData = [
+                <?php foreach (array_reverse($event_chart_data) as $event): ?>
+                    <?php echo $event['total_cadets'] ?? 0; ?>,
+                <?php endforeach; ?>
+            ];
+            
+            const attendancePercentageData = [
+                <?php foreach (array_reverse($event_chart_data) as $event): ?>
+                    <?php echo $event['attendance_percentage'] ?? 0; ?>,
+                <?php endforeach; ?>
+            ];
+            
+            new Chart(eventCtx, {
+                type: 'bar',
                 data: {
-                    labels: [<?php 
-                        $months = array_reverse($trend_data);
-                        foreach ($months as $index => $month) {
-                            echo "'" . $month['month_name'] . "'";
-                            if ($index < count($months) - 1) echo ',';
-                        }
-                    ?>],
+                    labels: eventLabels,
                     datasets: [
                         {
-                            label: 'Present',
-                            data: [<?php 
-                                foreach ($months as $index => $month) {
-                                    echo $month['present_count'] ?? 0;
-                                    if ($index < count($months) - 1) echo ',';
-                                }
-                            ?>],
+                            label: 'Check-ins',
+                            data: checkInData,
+                            backgroundColor: 'rgba(16, 185, 129, 0.8)',
                             borderColor: '#10b981',
-                            backgroundColor: 'rgba(16, 185, 129, 0.1)',
-                            tension: 0.4,
-                            fill: true,
-                            borderWidth: 2
+                            borderWidth: 1,
+                            borderRadius: 6,
+                            barPercentage: 0.7,
+                            categoryPercentage: 0.8
                         },
                         {
-                            label: 'Late',
-                            data: [<?php 
-                                foreach ($months as $index => $month) {
-                                    echo $month['late_count'] ?? 0;
-                                    if ($index < count($months) - 1) echo ',';
-                                }
-                            ?>],
+                            label: 'Check-outs',
+                            data: checkOutData,
+                            backgroundColor: 'rgba(245, 158, 11, 0.8)',
                             borderColor: '#f59e0b',
-                            backgroundColor: 'rgba(245, 158, 11, 0.1)',
-                            tension: 0.4,
-                            fill: true,
-                            borderWidth: 2
+                            borderWidth: 1,
+                            borderRadius: 6,
+                            barPercentage: 0.7,
+                            categoryPercentage: 0.8
                         },
                         {
-                            label: 'Attendance Rate %',
-                            data: [<?php 
-                                foreach ($months as $index => $month) {
-                                    echo $month['attendance_rate'] ?? 0;
-                                    if ($index < count($months) - 1) echo ',';
-                                }
-                            ?>],
+                            label: 'Attendance %',
+                            data: attendancePercentageData,
+                            type: 'line',
                             borderColor: '#8b5cf6',
                             backgroundColor: 'transparent',
-                            tension: 0.4,
-                            borderWidth: 2,
-                            borderDash: [5, 5],
+                            borderWidth: 3,
+                            pointBackgroundColor: '#8b5cf6',
+                            pointBorderColor: 'white',
+                            pointBorderWidth: 2,
+                            pointRadius: 5,
+                            pointHoverRadius: 7,
+                            tension: 0.3,
                             yAxisID: 'y1'
                         }
                     ]
@@ -1336,27 +1647,56 @@ $trend_data = $monthly_trend->fetchAll();
                     maintainAspectRatio: false,
                     plugins: {
                         legend: {
-                            position: 'bottom',
+                            position: 'top',
                             labels: {
                                 usePointStyle: true,
-                                padding: 20
+                                padding: 20,
+                                font: {
+                                    size: 12
+                                }
                             }
                         },
                         tooltip: {
                             mode: 'index',
-                            intersect: false
+                            intersect: false,
+                            backgroundColor: 'rgba(0, 0, 0, 0.8)',
+                            titleColor: '#f3f4f6',
+                            bodyColor: '#e5e7eb',
+                            borderColor: '#374151',
+                            borderWidth: 1,
+                            padding: 10,
+                            callbacks: {
+                                label: function(context) {
+                                    let label = context.dataset.label || '';
+                                    let value = context.raw || 0;
+                                    if (context.dataset.label === 'Attendance %') {
+                                        return `${label}: ${value}%`;
+                                    }
+                                    if (context.dataset.label === 'Check-ins' || context.dataset.label === 'Check-outs') {
+                                        const totalCadets = totalCadetsData[context.dataIndex];
+                                        const percentage = totalCadets > 0 ? ((value / totalCadets) * 100).toFixed(1) : 0;
+                                        return `${label}: ${value} (${percentage}% of cadets)`;
+                                    }
+                                    return `${label}: ${value}`;
+                                }
+                            }
                         }
                     },
                     scales: {
                         y: {
                             beginAtZero: true,
                             grid: {
-                                display: true,
-                                color: 'rgba(0, 0, 0, 0.05)'
+                                color: 'rgba(0, 0, 0, 0.05)',
+                                drawBorder: false
                             },
                             title: {
                                 display: true,
-                                text: 'Count'
+                                text: 'Number of Cadets',
+                                color: '#6b7280',
+                                font: {
+                                    size: 11,
+                                    weight: '500'
+                                }
                             }
                         },
                         y1: {
@@ -1368,7 +1708,24 @@ $trend_data = $monthly_trend->fetchAll();
                             },
                             title: {
                                 display: true,
-                                text: 'Rate (%)'
+                                text: 'Attendance Rate (%)',
+                                color: '#6b7280',
+                                font: {
+                                    size: 11,
+                                    weight: '500'
+                                }
+                            }
+                        },
+                        x: {
+                            grid: {
+                                display: false
+                            },
+                            ticks: {
+                                maxRotation: 45,
+                                minRotation: 45,
+                                font: {
+                                    size: 11
+                                }
                             }
                         }
                     }
@@ -1380,6 +1737,29 @@ $trend_data = $monthly_trend->fetchAll();
         function exportToPDF() {
             window.print();
         }
+        
+        // Quick jump function
+        function quickJump() {
+            const input = document.getElementById('quickJumpInput');
+            const page = parseInt(input.value);
+            const maxPage = <?php echo $total_pages; ?>;
+            
+            if (page && page >= 1 && page <= maxPage) {
+                const urlParams = new URLSearchParams(window.location.search);
+                urlParams.set('page', page);
+                urlParams.set('per_page', <?php echo $per_page; ?>);
+                window.location.href = '?' + urlParams.toString();
+            } else {
+                alert('Please enter a valid page number between 1 and ' + maxPage);
+            }
+        }
+        
+        // Enter key for quick jump
+        document.getElementById('quickJumpInput')?.addEventListener('keypress', function(e) {
+            if (e.key === 'Enter') {
+                quickJump();
+            }
+        });
     </script>
 </body>
 </html>

@@ -2,7 +2,6 @@
 // excuse_management.php
 require_once '../config/database.php';
 require_once '../includes/auth_check.php';
-// require_once 'archive_functions.php';
 requireAdminLogin();
 
 $action = isset($_GET['action']) ? $_GET['action'] : 'list';
@@ -10,33 +9,406 @@ $message = isset($_SESSION['message']) ? $_SESSION['message'] : '';
 $error = isset($_SESSION['error']) ? $_SESSION['error'] : '';
 unset($_SESSION['message'], $_SESSION['error']);
 
+// Function to mark attendance as excused when excuse is approved
+function markAttendanceExcused(PDO $pdo, $excuse_id, $cadet_id, $event_id, $admin_id) {
+    $startedTransaction = false;
+
+    try {
+        // Check if event exists and is not deleted
+        $event_stmt = $pdo->prepare("SELECT id FROM events WHERE id = ? AND deleted_at IS NULL");
+        $event_stmt->execute([$event_id]);
+        if (!$event_stmt->fetch()) {
+            error_log("Event ID {$event_id} not found for excuse #{$excuse_id}");
+            return false;
+        }
+
+        // Start a new transaction only if not already in one.
+        if (!$pdo->inTransaction()) {
+            $pdo->beginTransaction();
+            $startedTransaction = true;
+        }
+
+        // Check if attendance summary exists
+        $check_stmt = $pdo->prepare("
+            SELECT id, check_in_status, check_out_status 
+            FROM event_attendance_summary 
+            WHERE event_id = ? AND cadet_id = ?
+            FOR UPDATE
+        ");
+        $check_stmt->execute([$event_id, $cadet_id]);
+        $exists = $check_stmt->fetch(PDO::FETCH_ASSOC);
+
+        $current_time = date('Y-m-d H:i:s');
+        $remarks = "Automatically excused via approved excuse request #{$excuse_id} on {$current_time}";
+
+        if ($exists) {
+            // Update existing attendance record
+            $update_stmt = $pdo->prepare("
+                UPDATE event_attendance_summary 
+                SET check_in_status = 'excuse',
+                    check_out_status = 'excuse',
+                    is_late_check_in = 0,
+                    is_early_check_out = 0,
+                    remarks = CONCAT(IFNULL(remarks, ''), '; ', ?),
+                    updated_at = NOW()
+                WHERE event_id = ? AND cadet_id = ?
+            ");
+            $update_result = $update_stmt->execute([$remarks, $event_id, $cadet_id]);
+            
+            if (!$update_result) {
+                throw new Exception("Failed to update attendance summary");
+            }
+            
+            error_log("Updated existing attendance for cadet {$cadet_id} in event {$event_id} to excuse");
+        } else {
+            // Insert new attendance record
+            $insert_stmt = $pdo->prepare("
+                INSERT INTO event_attendance_summary 
+                (event_id, cadet_id, check_in_status, check_out_status, is_late_check_in, is_early_check_out, remarks, updated_at) 
+                VALUES (?, ?, 'excuse', 'excuse', 0, 0, ?, NOW())
+            ");
+            $insert_result = $insert_stmt->execute([$event_id, $cadet_id, $remarks]);
+            
+            if (!$insert_result) {
+                throw new Exception("Failed to insert attendance summary");
+            }
+            
+            error_log("Created new attendance record for cadet {$cadet_id} in event {$event_id} as excused");
+        }
+
+        // Write to attendance audit log
+        writeAttendanceAudit($pdo, $event_id, $cadet_id, 'excuse', 
+            'Automatically excused due to approved excuse request #' . $excuse_id, 'check_in', $admin_id);
+        
+        writeAttendanceAudit($pdo, $event_id, $cadet_id, 'excuse', 
+            'Automatically excused due to approved excuse request #' . $excuse_id, 'check_out', $admin_id);
+
+        // Log the action in excuse_action_logs
+        $log_stmt = $pdo->prepare("
+            INSERT INTO excuse_action_logs 
+            (excuse_id, user_type, action, performed_by_admin_id, details) 
+            VALUES (?, 'system', 'attendance_marked_excused', ?, ?)
+        ");
+        $log_stmt->execute([
+            $excuse_id,
+            $admin_id,
+            "Attendance automatically marked as excused for event ID: {$event_id}"
+        ]);
+
+        // Commit only if this function started the transaction.
+        if ($startedTransaction && $pdo->inTransaction()) {
+            $pdo->commit();
+        }
+
+        return true;
+
+    } catch (Exception $e) {
+        // Rollback only if this function started the transaction.
+        if ($startedTransaction && $pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        error_log("Failed to mark attendance as excused: " . $e->getMessage());
+        return false;
+    }
+}
+
+// Helper function to write attendance audit
+function writeAttendanceAudit(PDO $pdo, $event_id, $cadet_id, $status, $remarks, $action, $admin_id) {
+    try {
+        $normalized_status = ($status === 'excuse') ? 'excused' : $status;
+
+        // Check table structure
+        $columns = [];
+        $stmt = $pdo->query("SHOW COLUMNS FROM event_attendance");
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $col) {
+            $columns[$col['Field']] = true;
+        }
+
+        if (empty($columns)) {
+            return false;
+        }
+
+        // Legacy schema
+        if (isset($columns['scan_type'])) {
+            $scanType = ($action === 'check_out') ? 'out' : 'in';
+            $dummyHash = md5($event_id . $cadet_id . time() . $scanType);
+            $ip = $_SERVER['REMOTE_ADDR'] ?? '127.0.0.1';
+
+            $stmt = $pdo->prepare("
+                INSERT INTO event_attendance
+                (event_id, cadet_id, scan_type, scan_time, status, remarks, scanned_by_ip, qr_code_hash)
+                VALUES (?, ?, ?, NOW(), ?, ?, ?, ?)
+            ");
+            return $stmt->execute([$event_id, $cadet_id, $scanType, $normalized_status, $remarks, $ip, $dummyHash]);
+        }
+
+        // Current schema
+        if (!isset($columns['mp_id']) || !isset($columns['check_in_time']) || !isset($columns['attendance_status'])) {
+            return false;
+        }
+
+        $mp_stmt = $pdo->query("SELECT id FROM mp_accounts ORDER BY id ASC LIMIT 1");
+        $mp_id = $mp_stmt->fetchColumn();
+        if (!$mp_id) {
+            error_log("Attendance audit skipped: no MP account available for event {$event_id}, cadet {$cadet_id}");
+            return false;
+        }
+
+        $verification_method = isset($columns['verification_method']) ? 'system' : null;
+        $qr_verified = isset($columns['qr_code_verified']) ? 1 : null;
+        $setCheckoutNow = ($action === 'check_out') ? "NOW()" : "NULL";
+
+        $sql = "
+            INSERT INTO event_attendance
+            (event_id, cadet_id, mp_id, check_in_time, check_out_time, attendance_status, remarks" .
+                (isset($columns['qr_code_verified']) ? ", qr_code_verified" : "") .
+                (isset($columns['verification_method']) ? ", verification_method" : "") . ")
+            VALUES (?, ?, ?, NOW(), {$setCheckoutNow}, ?, ?" .
+                (isset($columns['qr_code_verified']) ? ", ?" : "") .
+                (isset($columns['verification_method']) ? ", ?" : "") . ")
+            ON DUPLICATE KEY UPDATE
+                attendance_status = VALUES(attendance_status),
+                remarks = CONCAT(IFNULL(event_attendance.remarks, ''), '; ', VALUES(remarks)),
+                check_in_time = COALESCE(event_attendance.check_in_time, NOW())" .
+                ($action === 'check_out' ? ",
+                check_out_time = NOW()" : "");
+
+        $params = [$event_id, $cadet_id, $mp_id, $normalized_status, $remarks];
+        if (isset($columns['qr_code_verified'])) {
+            $params[] = $qr_verified;
+        }
+        if (isset($columns['verification_method'])) {
+            $params[] = $verification_method;
+        }
+
+        $stmt = $pdo->prepare($sql);
+        return $stmt->execute($params);
+    } catch (Exception $e) {
+        error_log("Failed to write attendance audit: " . $e->getMessage());
+        return false;
+    }
+}
+
 // Handle excuse status updates
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (isset($_POST['update_excuse_status'])) {
-        $excuse_id = $_POST['excuse_id'];
-        $status = sanitize_input($_POST['status']);
-        $remarks = sanitize_input($_POST['remarks']);
-        $user_type = sanitize_input($_POST['user_type']);
+        $excuse_id = intval($_POST['excuse_id']);
+        $status = isset($_POST['status']) ? trim($_POST['status']) : '';
+        $remarks = isset($_POST['remarks']) ? trim($_POST['remarks']) : '';
         
-        // Update excuse status
-        if ($user_type === 'cadet') {
+        try {
+            // Get excuse details before update
+            $get_excuse = $pdo->prepare("
+                SELECT ce.*, ca.first_name, ca.last_name 
+                FROM cadet_excuses ce
+                JOIN cadet_accounts ca ON ce.cadet_id = ca.id
+                WHERE ce.id = ?
+            ");
+            $get_excuse->execute([$excuse_id]);
+            $excuse = $get_excuse->fetch();
+            
+            if (!$excuse) {
+                throw new Exception("Excuse request not found");
+            }
+            
+            // Start transaction
+            $pdo->beginTransaction();
+            
+            // Update excuse status
             $stmt = $pdo->prepare("UPDATE cadet_excuses SET 
-                status = ?, reviewed_by = ?, reviewed_at = NOW(), remarks = ? 
+                status = ?, 
+                reviewed_by = ?, 
+                reviewed_at = NOW(), 
+                remarks = CONCAT(IFNULL(remarks, ''), ?) 
                 WHERE id = ?");
-        } else {
-            $stmt = $pdo->prepare("UPDATE mp_excuses SET 
-                status = ?, reviewed_by = ?, reviewed_at = NOW(), remarks = ? 
-                WHERE id = ?");
+            
+            $admin_remarks = $remarks ? " | Admin remarks: " . $remarks : "";
+            
+            if (!$stmt->execute([$status, $_SESSION['admin_id'], $admin_remarks, $excuse_id])) {
+                throw new Exception("Failed to update excuse status");
+            }
+            
+            // Log the action in excuse_action_logs
+            $log_stmt = $pdo->prepare("INSERT INTO excuse_action_logs 
+                (excuse_id, user_type, action, performed_by_admin_id, details) 
+                VALUES (?, 'admin', ?, ?, ?)");
+            $log_stmt->execute([
+                $excuse_id, 
+                $status, 
+                $_SESSION['admin_id'],
+                "Status updated to {$status}" . ($remarks ? " with remarks: {$remarks}" : "")
+            ]);
+            
+            // If status is approved and there's an associated event, mark attendance as excused
+            if ($status === 'approved' && !empty($excuse['event_id'])) {
+                error_log("Attempting to mark attendance as excused for excuse #{$excuse_id}, cadet {$excuse['cadet_id']}, event {$excuse['event_id']}");
+                
+                $attendance_marked = markAttendanceExcused(
+                    $pdo, 
+                    $excuse_id, 
+                    $excuse['cadet_id'], 
+                    $excuse['event_id'], 
+                    $_SESSION['admin_id']
+                );
+                
+                if ($attendance_marked) {
+                    $_SESSION['message'] = "Excuse request approved and attendance automatically marked as excused for " . 
+                                          htmlspecialchars($excuse['first_name'] . ' ' . $excuse['last_name']);
+                    error_log("Successfully marked attendance as excused for excuse #{$excuse_id}");
+                } else {
+                    $_SESSION['message'] = "Excuse request approved but failed to mark attendance automatically. " .
+                                          "Please check attendance manually.";
+                    error_log("Failed to mark attendance as excused for excuse #{$excuse_id}");
+                }
+            } else {
+                $_SESSION['message'] = "Excuse request has been " . strtoupper($status) . " successfully!";
+            }
+            
+            // Commit transaction
+            $pdo->commit();
+            
+        } catch (Exception $e) {
+            // Rollback if transaction is active
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            $_SESSION['error'] = "Error: " . $e->getMessage();
+            error_log("Excuse update error: " . $e->getMessage());
         }
         
-        if ($stmt->execute([$status, $_SESSION['admin_id'], $remarks, $excuse_id])) {
-            // Log the action
-            logExcuseAction($pdo, $excuse_id, $user_type, $status, $_SESSION['admin_id']);
-            $_SESSION['message'] = "Excuse request has been " . strtoupper($status) . " successfully!";
-        } else {
-            $_SESSION['error'] = "Failed to update excuse status.";
-        }
         header('Location: excuse_management.php');
+        exit();
+    }
+    
+    // Handle delete action
+    if (isset($_POST['delete_excuse'])) {
+        $excuse_id = intval($_POST['excuse_id']);
+        $permanent = isset($_POST['permanent']) && $_POST['permanent'] == '1';
+        
+        try {
+            if ($permanent) {
+                // Permanently delete
+                // Get attachment paths to delete files
+                $stmt = $pdo->prepare("SELECT attachment_path FROM cadet_excuses WHERE id = ?");
+                $stmt->execute([$excuse_id]);
+                $excuse = $stmt->fetch();
+                
+                if ($excuse && !empty($excuse['attachment_path'])) {
+                    $attachments = json_decode($excuse['attachment_path'], true);
+                    if (is_array($attachments)) {
+                        foreach ($attachments as $attachment) {
+                            $file_path = '../../uploads/excuses/' . $attachment;
+                            if (file_exists($file_path)) {
+                                unlink($file_path);
+                            }
+                        }
+                    } else {
+                        // Backward compatibility for single attachment
+                        $file_path = '../../uploads/excuses/' . $excuse['attachment_path'];
+                        if (file_exists($file_path)) {
+                            unlink($file_path);
+                        }
+                    }
+                }
+                
+                // Delete from database
+                $stmt = $pdo->prepare("DELETE FROM cadet_excuses WHERE id = ?");
+                $stmt->execute([$excuse_id]);
+                $_SESSION['message'] = "Excuse request permanently deleted successfully!";
+            } else {
+                // Soft delete (archive)
+                $stmt = $pdo->prepare("UPDATE cadet_excuses SET is_archived = 1, archived_at = NOW() WHERE id = ?");
+                $stmt->execute([$excuse_id]);
+                $_SESSION['message'] = "Excuse request moved to trash successfully!";
+            }
+        } catch (Exception $e) {
+            $_SESSION['error'] = "Failed to delete excuse request: " . $e->getMessage();
+            error_log("Delete error: " . $e->getMessage());
+        }
+        
+        header('Location: excuse_management.php');
+        exit();
+    }
+
+    // Handle restore action
+    if (isset($_POST['restore_excuse'])) {
+        $excuse_id = intval($_POST['excuse_id']);
+
+        try {
+            $stmt = $pdo->prepare("UPDATE cadet_excuses SET is_archived = 0, archived_at = NULL WHERE id = ?");
+            if ($stmt->execute([$excuse_id])) {
+                // Log the action
+                $log_stmt = $pdo->prepare("INSERT INTO excuse_action_logs 
+                    (excuse_id, user_type, action, performed_by_admin_id) 
+                    VALUES (?, 'admin', 'restored', ?)");
+                $log_stmt->execute([$excuse_id, $_SESSION['admin_id']]);
+                
+                $_SESSION['message'] = "Excuse request restored from trash successfully!";
+            } else {
+                $_SESSION['error'] = "Failed to restore excuse request.";
+            }
+        } catch (Exception $e) {
+            $_SESSION['error'] = "Failed to restore excuse request: " . $e->getMessage();
+            error_log("Restore error: " . $e->getMessage());
+        }
+
+        header('Location: excuse_management.php?show_archived=1');
+        exit();
+    }
+
+    // Handle bulk restore all (trash)
+    if (isset($_POST['bulk_action']) && $_POST['bulk_action'] === 'restore_all') {
+        try {
+            $excuse_ids = $_POST['excuse_ids'] ?? [];
+            if (!is_array($excuse_ids)) {
+                $excuse_ids = [];
+            }
+
+            $excuse_ids = array_values(array_unique(array_map('intval', $excuse_ids)));
+            $excuse_ids = array_values(array_filter($excuse_ids, function ($id) {
+                return $id > 0;
+            }));
+
+            if (empty($excuse_ids)) {
+                $_SESSION['error'] = "Please select at least one archived excuse request to restore.";
+                header('Location: excuse_management.php?show_archived=1');
+                exit();
+            }
+
+            $placeholders = implode(',', array_fill(0, count($excuse_ids), '?'));
+            $stmt = $pdo->prepare("SELECT id FROM cadet_excuses WHERE is_archived = 1 AND id IN ($placeholders)");
+            $stmt->execute($excuse_ids);
+            $archived_excuse_ids = $stmt->fetchAll(PDO::FETCH_COLUMN);
+
+            if (empty($archived_excuse_ids)) {
+                $_SESSION['error'] = "Selected excuse requests are not available in trash.";
+            } else {
+                $pdo->beginTransaction();
+
+                $restore_placeholders = implode(',', array_fill(0, count($archived_excuse_ids), '?'));
+                $restore_stmt = $pdo->prepare("UPDATE cadet_excuses SET is_archived = 0, archived_at = NULL WHERE id IN ($restore_placeholders) AND is_archived = 1");
+                $restore_stmt->execute($archived_excuse_ids);
+
+                foreach ($archived_excuse_ids as $excuse_id) {
+                    $log_stmt = $pdo->prepare("INSERT INTO excuse_action_logs 
+                        (excuse_id, user_type, action, performed_by_admin_id) 
+                        VALUES (?, 'admin', 'restored', ?)");
+                    $log_stmt->execute([$excuse_id, $_SESSION['admin_id']]);
+                }
+
+                $pdo->commit();
+                $restored_count = count($archived_excuse_ids);
+                $_SESSION['message'] = "$restored_count excuse requests restored from trash successfully!";
+            }
+        } catch (Exception $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            $_SESSION['error'] = "Failed to restore archived excuse requests: " . $e->getMessage();
+            error_log("Bulk restore error: " . $e->getMessage());
+        }
+
+        header('Location: excuse_management.php?show_archived=1');
         exit();
     }
     
@@ -44,38 +416,168 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (isset($_POST['bulk_action']) && $_POST['bulk_action'] === 'update_status') {
         $bulk_status = $_POST['bulk_status'];
         $excuse_ids = $_POST['excuse_ids'] ?? [];
-        $user_types = $_POST['user_types'] ?? [];
+        
+        if (empty($excuse_ids)) {
+            $_SESSION['error'] = "No excuses selected";
+            header('Location: excuse_management.php');
+            exit();
+        }
         
         $success_count = 0;
         $fail_count = 0;
+        $attendance_marked_count = 0;
+        $errors = [];
         
-        for ($i = 0; $i < count($excuse_ids); $i++) {
-            $excuse_id = $excuse_ids[$i];
-            $user_type = $user_types[$i];
-            
-            if ($user_type === 'cadet') {
+        // Start transaction
+        $pdo->beginTransaction();
+        
+        try {
+            foreach ($excuse_ids as $excuse_id) {
+                $excuse_id = intval($excuse_id);
+                
+                // Get excuse details first
+                $get_excuse = $pdo->prepare("
+                    SELECT ce.*, ca.first_name, ca.last_name 
+                    FROM cadet_excuses ce
+                    JOIN cadet_accounts ca ON ce.cadet_id = ca.id
+                    WHERE ce.id = ?
+                ");
+                $get_excuse->execute([$excuse_id]);
+                $excuse = $get_excuse->fetch();
+                
+                if (!$excuse) {
+                    $fail_count++;
+                    $errors[] = "Excuse #{$excuse_id} not found";
+                    continue;
+                }
+                
+                // Update excuse status
                 $stmt = $pdo->prepare("UPDATE cadet_excuses SET 
                     status = ?, reviewed_by = ?, reviewed_at = NOW() 
                     WHERE id = ?");
-            } else {
-                $stmt = $pdo->prepare("UPDATE mp_excuses SET 
-                    status = ?, reviewed_by = ?, reviewed_at = NOW() 
-                    WHERE id = ?");
+                
+                if (!$stmt->execute([$bulk_status, $_SESSION['admin_id'], $excuse_id])) {
+                    $fail_count++;
+                    $errors[] = "Failed to update excuse #{$excuse_id}";
+                    continue;
+                }
+                
+                // Log the action
+                $log_stmt = $pdo->prepare("INSERT INTO excuse_action_logs 
+                    (excuse_id, user_type, action, performed_by_admin_id) 
+                    VALUES (?, 'admin', ?, ?)");
+                $log_stmt->execute([$excuse_id, $bulk_status, $_SESSION['admin_id']]);
+                
+                // If bulk approving and event exists, mark attendance as excused
+                if ($bulk_status === 'approved' && !empty($excuse['event_id'])) {
+                    error_log("Bulk approving excuse #{$excuse_id} for event {$excuse['event_id']}");
+                    
+                    $attendance_marked = markAttendanceExcused(
+                        $pdo, 
+                        $excuse_id, 
+                        $excuse['cadet_id'], 
+                        $excuse['event_id'], 
+                        $_SESSION['admin_id']
+                    );
+                    
+                    if ($attendance_marked) {
+                        $attendance_marked_count++;
+                        error_log("Successfully marked attendance for bulk approved excuse #{$excuse_id}");
+                    } else {
+                        error_log("Failed to mark attendance for bulk approved excuse #{$excuse_id}");
+                    }
+                }
+                
+                $success_count++;
             }
             
-            if ($stmt->execute([$bulk_status, $_SESSION['admin_id'], $excuse_id])) {
-                logExcuseAction($pdo, $excuse_id, $user_type, $bulk_status, $_SESSION['admin_id']);
+            // Commit transaction
+            $pdo->commit();
+            
+            if ($success_count > 0) {
+                $message = "$success_count excuse requests updated to " . strtoupper($bulk_status) . " successfully!";
+                if ($attendance_marked_count > 0) {
+                    $message .= " $attendance_marked_count attendance records automatically marked as excused.";
+                }
+                $_SESSION['message'] = $message;
+            }
+            if ($fail_count > 0) {
+                $_SESSION['error'] = "$fail_count requests failed to update. " . implode("; ", $errors);
+            }
+        } catch (Exception $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            $_SESSION['error'] = "Bulk update failed: " . $e->getMessage();
+            error_log("Bulk update error: " . $e->getMessage());
+        }
+        
+        header('Location: excuse_management.php');
+        exit();
+    }
+    
+    // Handle bulk delete
+    if (isset($_POST['bulk_action']) && $_POST['bulk_action'] === 'delete') {
+        $excuse_ids = $_POST['excuse_ids'] ?? [];
+        $permanent = isset($_POST['permanent_delete']) && $_POST['permanent_delete'] == '1';
+        
+        if (empty($excuse_ids)) {
+            $_SESSION['error'] = "No excuses selected";
+            header('Location: excuse_management.php');
+            exit();
+        }
+        
+        $success_count = 0;
+        $fail_count = 0;
+        $errors = [];
+        
+        foreach ($excuse_ids as $excuse_id) {
+            try {
+                $excuse_id = intval($excuse_id);
+                
+                if ($permanent) {
+                    // Get attachment paths to delete files
+                    $stmt = $pdo->prepare("SELECT attachment_path FROM cadet_excuses WHERE id = ?");
+                    $stmt->execute([$excuse_id]);
+                    $excuse = $stmt->fetch();
+                    
+                    if ($excuse && !empty($excuse['attachment_path'])) {
+                        $attachments = json_decode($excuse['attachment_path'], true);
+                        if (is_array($attachments)) {
+                            foreach ($attachments as $attachment) {
+                                $file_path = '../../uploads/excuses/' . $attachment;
+                                if (file_exists($file_path)) {
+                                    unlink($file_path);
+                                }
+                            }
+                        } else {
+                            $file_path = '../../uploads/excuses/' . $excuse['attachment_path'];
+                            if (file_exists($file_path)) {
+                                unlink($file_path);
+                            }
+                        }
+                    }
+                    
+                    $stmt = $pdo->prepare("DELETE FROM cadet_excuses WHERE id = ?");
+                    $stmt->execute([$excuse_id]);
+                } else {
+                    $stmt = $pdo->prepare("UPDATE cadet_excuses SET is_archived = 1, archived_at = NOW() WHERE id = ?");
+                    $stmt->execute([$excuse_id]);
+                }
                 $success_count++;
-            } else {
+            } catch (Exception $e) {
                 $fail_count++;
+                $errors[] = "Excuse #{$excuse_id}: " . $e->getMessage();
+                error_log("Delete error for excuse ID {$excuse_id}: " . $e->getMessage());
             }
         }
         
         if ($success_count > 0) {
-            $_SESSION['message'] = "$success_count excuse requests updated to " . strtoupper($bulk_status) . " successfully!";
+            $action_type = $permanent ? "permanently deleted" : "moved to trash";
+            $_SESSION['message'] = "$success_count excuse requests $action_type successfully!";
         }
         if ($fail_count > 0) {
-            $_SESSION['error'] = "$fail_count requests failed to update.";
+            $_SESSION['error'] = "$fail_count requests failed to delete. " . implode("; ", $errors);
         }
         
         header('Location: excuse_management.php');
@@ -83,49 +585,74 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 }
 
-// Function to log excuse actions
-function logExcuseAction($pdo, $excuse_id, $user_type, $action, $admin_id) {
-    // Check if excuse_action_logs table exists
-    try {
-        $stmt = $pdo->prepare("INSERT INTO excuse_action_logs 
-            (excuse_id, user_type, action, performed_by_admin_id) 
-            VALUES (?, ?, ?, ?)");
-        return $stmt->execute([$excuse_id, $user_type, $action, $admin_id]);
-    } catch (Exception $e) {
-        // Table might not exist, log error but don't fail
-        error_log("Failed to log excuse action: " . $e->getMessage());
-        return false;
-    }
+// Get stats
+try {
+    $total_pending = $pdo->query("SELECT COUNT(*) FROM cadet_excuses WHERE status = 'pending' AND (is_archived IS NULL OR is_archived = 0)")->fetchColumn();
+} catch (Exception $e) {
+    $total_pending = 0;
 }
 
-// Get stats
-$pending_cadet = $pdo->query("SELECT COUNT(*) FROM cadet_excuses WHERE status = 'pending' AND (is_archived IS NULL OR is_archived = FALSE)")->fetchColumn();
-$pending_mp = $pdo->query("SELECT COUNT(*) FROM mp_excuses WHERE status = 'pending' AND (is_archived IS NULL OR is_archived = FALSE)")->fetchColumn();
-$total_pending = $pending_cadet + $pending_mp;
+try {
+    $approved_today = $pdo->query("
+        SELECT COUNT(*) FROM cadet_excuses 
+        WHERE DATE(created_at) = CURDATE() 
+        AND status = 'approved'
+        AND (is_archived IS NULL OR is_archived = 0)
+    ")->fetchColumn();
+} catch (Exception $e) {
+    $approved_today = 0;
+}
 
-$approved_today = $pdo->query("
-    SELECT COUNT(*) FROM (
-        SELECT created_at FROM cadet_excuses WHERE DATE(created_at) = CURDATE() AND status = 'approved'
-        UNION ALL
-        SELECT created_at FROM mp_excuses WHERE DATE(created_at) = CURDATE() AND status = 'approved'
-    ) as approved
-")->fetchColumn();
+try {
+    $total_excuses = $pdo->query("
+        SELECT COUNT(*) FROM cadet_excuses 
+        WHERE is_archived IS NULL OR is_archived = 0
+    ")->fetchColumn();
+} catch (Exception $e) {
+    $total_excuses = 0;
+}
 
-$total_excuses = $pdo->query("
-    SELECT COUNT(*) FROM (
-        SELECT id FROM cadet_excuses WHERE is_archived IS NULL OR is_archived = FALSE
-        UNION ALL
-        SELECT id FROM mp_excuses WHERE is_archived IS NULL OR is_archived = FALSE
-    ) as total
-")->fetchColumn();
-
-$cadet_count = $pdo->query("SELECT COUNT(*) FROM cadet_excuses WHERE is_archived IS NULL OR is_archived = FALSE")->fetchColumn();
-$mp_count = $pdo->query("SELECT COUNT(*) FROM mp_excuses WHERE is_archived IS NULL OR is_archived = FALSE")->fetchColumn();
+try {
+    $archived_count = $pdo->query("
+        SELECT COUNT(*) FROM cadet_excuses 
+        WHERE is_archived = 1
+    ")->fetchColumn();
+} catch (Exception $e) {
+    $archived_count = 0;
+}
 
 // Get courses and platoons for filters
-$courses = $pdo->query("SELECT DISTINCT course FROM cadet_accounts WHERE course IS NOT NULL ORDER BY course")->fetchAll();
-$platoons = $pdo->query("SELECT DISTINCT platoon FROM cadet_accounts WHERE platoon IS NOT NULL ORDER BY platoon")->fetchAll();
-$companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE company IS NOT NULL ORDER BY company")->fetchAll();
+$courses = [];
+try {
+    $courses = $pdo->query("SELECT DISTINCT course FROM cadet_accounts WHERE course IS NOT NULL ORDER BY course")->fetchAll();
+} catch (Exception $e) {
+    $courses = [];
+}
+
+$platoons = [];
+try {
+    $platoons = $pdo->query("SELECT DISTINCT platoon FROM cadet_accounts WHERE platoon IS NOT NULL ORDER BY platoon")->fetchAll();
+} catch (Exception $e) {
+    $platoons = [];
+}
+
+$companies = [];
+try {
+    $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE company IS NOT NULL ORDER BY company")->fetchAll();
+} catch (Exception $e) {
+    $companies = [];
+}
+
+// Get events for filter
+$events = [];
+try {
+    $events = $pdo->query("SELECT id, event_name, event_date FROM events WHERE status != 'cancelled' ORDER BY event_date DESC")->fetchAll();
+} catch (Exception $e) {
+    $events = [];
+}
+
+// Determine if showing archived
+$show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -195,6 +722,12 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
             border-color: #e57373;
         }
         
+        .status-archived {
+            background: linear-gradient(135deg, #e0e0e0 0%, #bdbdbd 100%);
+            color: #424242;
+            border-color: #9e9e9e;
+        }
+        
         .filter-section {
             background: white;
             border-radius: 12px;
@@ -239,6 +772,15 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
             transform: translateY(-2px);
             box-shadow: 0 12px 24px rgba(0, 0, 0, 0.1);
             border-left-color: var(--accent);
+        }
+        
+        .excuse-card.archived {
+            background-color: #f5f5f5;
+            opacity: 0.8;
+        }
+        
+        .excuse-card.archived:hover {
+            opacity: 1;
         }
         
         .stat-card {
@@ -419,18 +961,180 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
             font-weight: 600;
         }
         
-        .badge-mp {
-            background: #ede9fe;
-            color: #5b21b6;
+        .event-badge {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            padding: 4px 12px;
+            border-radius: 20px;
+            font-size: 11px;
+            font-weight: 500;
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+        }
+        
+        .event-warning {
+            background: #fef3c7;
+            color: #92400e;
+            padding: 4px 12px;
+            border-radius: 20px;
+            font-size: 11px;
+            font-weight: 500;
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+        }
+        
+        .action-button {
+            transition: all 0.2s;
+        }
+        
+        .action-button:hover {
+            transform: translateY(-2px);
+        }
+        
+        .delete-button {
+            background: linear-gradient(135deg, #ef4444 0%, #dc2626 100%);
+        }
+        
+        .delete-button:hover {
+            background: linear-gradient(135deg, #dc2626 0%, #b91c1c 100%);
+        }
+
+        .status-dropdown {
+            border: 2px solid #e2e8f0;
+            border-radius: 8px;
+            padding: 6px 10px;
+            font-size: 13px;
+            font-weight: 500;
+            transition: all 0.2s;
+            cursor: pointer;
+            background-color: white;
+        }
+        
+        .status-dropdown:hover {
+            border-color: var(--primary);
+        }
+        
+        .status-dropdown.pending {
+            color: #b76e1e;
+            background-color: #fff3e0;
+        }
+        
+        .status-dropdown.approved {
+            color: #2e7d32;
+            background-color: #e8f5e9;
+        }
+        
+        .status-dropdown.denied {
+            color: #b71c1c;
+            background-color: #ffebee;
+        }
+        
+        .status-dropdown:focus {
+            outline: none;
+            border-color: var(--primary);
+            ring: 2px solid var(--primary);
+        }
+
+        /* Multiple attachments gallery styles */
+        .attachment-gallery {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-top: 5px;
+        }
+        
+        .attachment-thumbnail {
+            width: 50px;
+            height: 50px;
+            border-radius: 8px;
+            object-fit: cover;
+            border: 2px solid #e2e8f0;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+        
+        .attachment-thumbnail:hover {
+            transform: scale(1.1);
+            border-color: var(--primary);
+            box-shadow: 0 4px 8px rgba(0,0,0,0.1);
+        }
+        
+        .attachment-count-badge {
+            background-color: var(--primary);
+            color: white;
+            border-radius: 16px;
             padding: 2px 8px;
-            border-radius: 12px;
+            font-size: 11px;
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+        }
+        
+        .modal-gallery {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+            gap: 16px;
+            margin-top: 16px;
+        }
+        
+        .modal-gallery-item {
+            border: 1px solid #e2e8f0;
+            border-radius: 8px;
+            overflow: hidden;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+        
+        .modal-gallery-item:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 8px 16px rgba(0,0,0,0.1);
+        }
+        
+        .modal-gallery-item img {
+            width: 100%;
+            height: 150px;
+            object-fit: cover;
+        }
+        
+        .modal-gallery-item .filename {
+            padding: 8px;
+            font-size: 11px;
+            background: #f8fafc;
+            border-top: 1px solid #e2e8f0;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .auto-excused-badge {
+            background: linear-gradient(135deg, #8b5cf6 0%, #6d28d9 100%);
+            color: white;
+            padding: 4px 8px;
+            border-radius: 16px;
             font-size: 10px;
             font-weight: 600;
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            margin-left: 8px;
+        }
+
+        .success-message {
+            background: linear-gradient(135deg, #22c55e 0%, #16a34a 100%);
+            color: white;
+            padding: 12px 16px;
+            border-radius: 12px;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            margin-bottom: 16px;
         }
     </style>
 </head>
 <body class="bg-gray-50">
-    <?php include 'dashboard_header.php'; // Fixed path - go up one level ?>
+    <?php include 'dashboard_header.php'; ?>
     
     <!-- Toast Container -->
     <div id="toastContainer" class="fixed top-4 right-4 z-9999 space-y-2"></div>
@@ -445,12 +1149,11 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
                     </div>
                     <div>
                         <h1 class="text-3xl header-font font-bold text-white flex items-center gap-3">
-                            Excuse Management System
-                            <span class="px-3 py-1 text-xs bg-yellow-400 text-gray-900 rounded-full">Command Center</span>
+                        Excuse Management
                         </h1>
                         <p class="text-blue-100 mt-1 flex items-center gap-2">
                             <i class="fas fa-shield-alt"></i>
-                            Review, approve, and manage excuse requests from cadets and military personnel
+                            Review, approve, deny, and manage excuse requests from cadets
                         </p>
                     </div>
                 </div>
@@ -500,29 +1203,20 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
                             <i class="fas fa-file-alt text-blue-300 text-xl"></i>
                         </div>
                     </div>
-                    <span class="text-xs text-blue-200 mt-2 block">Cadet: <?php echo $cadet_count; ?> | MP: <?php echo $mp_count; ?></span>
+                    <span class="text-xs text-blue-200 mt-2 block">Active records</span>
                 </div>
                 
                 <div class="bg-white/10 backdrop-blur-lg rounded-xl p-5 border border-white/20">
                     <div class="flex items-center justify-between">
                         <div>
-                            <p class="text-blue-100 text-sm">With Attachments</p>
-                            <?php
-                            $with_attachments = $pdo->query("
-                                SELECT COUNT(*) FROM (
-                                    SELECT id FROM cadet_excuses WHERE attachment_path IS NOT NULL AND (is_archived IS NULL OR is_archived = FALSE)
-                                    UNION ALL
-                                    SELECT id FROM mp_excuses WHERE attachment_path IS NOT NULL AND (is_archived IS NULL OR is_archived = FALSE)
-                                ) as with_attachments
-                            ")->fetchColumn();
-                            ?>
-                            <p class="text-white text-2xl font-bold mt-1"><?php echo $with_attachments; ?></p>
+                            <p class="text-blue-100 text-sm">In Trash</p>
+                            <p class="text-white text-2xl font-bold mt-1"><?php echo $archived_count; ?></p>
                         </div>
-                        <div class="w-12 h-12 rounded-full bg-purple-400/20 flex items-center justify-center">
-                            <i class="fas fa-paperclip text-purple-300 text-xl"></i>
+                        <div class="w-12 h-12 rounded-full bg-gray-400/20 flex items-center justify-center">
+                            <i class="fas fa-trash-alt text-gray-300 text-xl"></i>
                         </div>
                     </div>
-                    <span class="text-xs text-blue-200 mt-2 block">Requires document review</span>
+                    <span class="text-xs text-blue-200 mt-2 block">Archived records</span>
                 </div>
             </div>
         </div>
@@ -530,7 +1224,7 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
         <main class="px-8 pb-12">
             <?php if ($message): ?>
                 <div class="mb-6 animate-fade-in">
-                    <div class="bg-linear-to-r from-green-50 to-emerald-50 border border-green-200 rounded-xl p-4 flex items-center gap-3 shadow-lg">
+                    <div class="bg-gradient-to-r from-green-50 to-emerald-50 border border-green-200 rounded-xl p-4 flex items-center gap-3 shadow-lg">
                         <div class="w-10 h-10 rounded-full bg-green-100 flex items-center justify-center">
                             <i class="fas fa-check-circle text-green-600 text-xl"></i>
                         </div>
@@ -560,51 +1254,28 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
                 </div>
             <?php endif; ?>
             
-            <!-- Main Content Tabs -->
-            <div class="bg-white rounded-xl shadow-lg border border-gray-200 overflow-hidden">
-                <!-- Tab Navigation -->
-                <div class="nav-tabs bg-gray-50">
-                    <?php
-                    $current_tab = isset($_GET['user_type']) ? $_GET['user_type'] : (isset($_GET['status']) ? 'pending' : 'all');
-                    ?>
-                    <button onclick="switchTab('all')" id="tab-all" class="nav-tab <?php echo $current_tab == 'all' ? 'active' : ''; ?>">
-                        <i class="fas fa-layer-group mr-2"></i>
-                        All Excuses
-                        <span class="ml-2 px-2 py-0.5 bg-gray-200 text-gray-700 rounded-full text-xs">
-                            <?php echo $total_excuses; ?>
-                        </span>
-                    </button>
-                    <button onclick="switchTab('cadet')" id="tab-cadet" class="nav-tab <?php echo $current_tab == 'cadet' ? 'active' : ''; ?>">
-                        <i class="fas fa-user-graduate mr-2"></i>
-                        Cadet Excuses
-                        <span class="ml-2 px-2 py-0.5 bg-blue-100 text-blue-700 rounded-full text-xs">
-                            <?php echo $cadet_count; ?>
-                        </span>
-                    </button>
-                    <button onclick="switchTab('mp')" id="tab-mp" class="nav-tab <?php echo $current_tab == 'mp' ? 'active' : ''; ?>">
-                        <i class="fas fa-user-shield mr-2"></i>
-                        MP Excuses
-                        <span class="ml-2 px-2 py-0.5 bg-indigo-100 text-indigo-700 rounded-full text-xs">
-                            <?php echo $mp_count; ?>
-                        </span>
-                    </button>
-                    <button onclick="switchTab('pending')" id="tab-pending" class="nav-tab <?php echo $current_tab == 'pending' ? 'active' : ''; ?>">
-                        <i class="fas fa-hourglass-half mr-2"></i>
-                        Pending
-                        <?php if ($total_pending > 0): ?>
-                            <span class="ml-2 px-2 py-0.5 bg-yellow-100 text-yellow-700 rounded-full text-xs pulse">
-                                <?php echo $total_pending; ?>
-                            </span>
-                        <?php endif; ?>
-                    </button>
+            <!-- View Toggle -->
+            <div class="mb-4 flex justify-end">
+                <div class="bg-white rounded-lg shadow-sm border border-gray-200 p-1 flex gap-1">
+                    <a href="excuse_management.php<?php echo isset($_GET['show_archived']) ? '?' . http_build_query(array_diff_key($_GET, ['show_archived' => ''])) : ''; ?>" 
+                       class="px-4 py-2 rounded-md text-sm font-medium transition-all <?php echo !$show_archived ? 'bg-[#1e3a5f] text-white' : 'text-gray-600 hover:bg-gray-100'; ?>">
+                        <i class="fas fa-list mr-2"></i>Active Excuses
+                    </a>
+                    <a href="excuse_management.php?show_archived=1<?php echo isset($_GET) && !empty($_GET) ? '&' . http_build_query(array_diff_key($_GET, ['show_archived' => ''])) : ''; ?>" 
+                       class="px-4 py-2 rounded-md text-sm font-medium transition-all <?php echo $show_archived ? 'bg-[#1e3a5f] text-white' : 'text-gray-600 hover:bg-gray-100'; ?>">
+                        <i class="fas fa-trash-alt mr-2"></i>Trash (<?php echo $archived_count; ?>)
+                    </a>
                 </div>
-                
-                <!-- Advanced Filter Section -->
+            </div>
+            
+            <!-- Advanced Filter Section - Hide when viewing archived -->
+            <?php if (!$show_archived): ?>
+            <div class="bg-white rounded-xl shadow-lg border border-gray-200 overflow-hidden mb-6">
                 <div class="p-6 border-b border-gray-200 bg-white">
                     <div class="flex items-center justify-between mb-4">
                         <h3 class="text-lg font-semibold text-gray-900 flex items-center gap-2">
                             <i class="fas fa-filter text-[#1e3a5f]"></i>
-                            Advanced Filters
+                            Filter Excuse Requests
                         </h3>
                         <div class="flex items-center gap-2">
                             <span class="filter-tag">
@@ -624,11 +1295,11 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
                             <div class="col-span-1 lg:col-span-2">
                                 <label class="block text-sm font-medium text-gray-700 mb-2">
                                     <i class="fas fa-search text-gray-400 mr-1"></i>
-                                    Search by Name
+                                    Search by Cadet Name
                                 </label>
                                 <div class="relative">
                                     <input type="text" name="search" id="searchName" 
-                                           placeholder="Enter cadet or MP name..."
+                                           placeholder="Enter cadet name..."
                                            value="<?php echo isset($_GET['search']) ? htmlspecialchars($_GET['search']) : ''; ?>"
                                            class="w-full pl-12 pr-4 py-3 border-2 border-gray-200 rounded-xl focus:border-[#1e3a5f] focus:ring-2 focus:ring-[#1e3a5f]/20 transition-all text-sm">
                                     <div class="absolute left-4 top-1/2 transform -translate-y-1/2 text-gray-400">
@@ -671,6 +1342,24 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
                         </div>
                         
                         <div class="grid grid-cols-1 md:grid-cols-5 gap-4 mt-4">
+                            <!-- Event Filter -->
+                            <?php if (!empty($events)): ?>
+                            <div>
+                                <label class="block text-sm font-medium text-gray-700 mb-2">
+                                    <i class="fas fa-calendar-alt text-gray-400 mr-1"></i>
+                                    Event
+                                </label>
+                                <select name="event_id" id="filterEvent" class="w-full px-4 py-3 border-2 border-gray-200 rounded-xl focus:border-[#1e3a5f] focus:ring-2 focus:ring-[#1e3a5f]/20 transition-all text-sm bg-white">
+                                    <option value="">All Events</option>
+                                    <?php foreach ($events as $e): ?>
+                                        <option value="<?php echo $e['id']; ?>" <?php echo (isset($_GET['event_id']) && $_GET['event_id'] == $e['id']) ? 'selected' : ''; ?>>
+                                            <?php echo htmlspecialchars($e['event_name']); ?> (<?php echo date('M d, Y', strtotime($e['event_date'])); ?>)
+                                        </option>
+                                    <?php endforeach; ?>
+                                </select>
+                            </div>
+                            <?php endif; ?>
+                            
                             <!-- Status Filter -->
                             <div>
                                 <label class="block text-sm font-medium text-gray-700 mb-2">
@@ -711,15 +1400,6 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
                                        class="w-full px-4 py-3 border-2 border-gray-200 rounded-xl focus:border-[#1e3a5f] focus:ring-2 focus:ring-[#1e3a5f]/20 transition-all text-sm">
                             </div>
                             
-                            <div>
-                                <label class="block text-sm font-medium text-gray-700 mb-2">
-                                    <i class="fas fa-calendar-alt text-gray-400 mr-1"></i>
-                                    To Date
-                                </label>
-                                <input type="date" name="date_to" id="dateTo" value="<?php echo isset($_GET['date_to']) ? htmlspecialchars($_GET['date_to']) : ''; ?>" 
-                                       class="w-full px-4 py-3 border-2 border-gray-200 rounded-xl focus:border-[#1e3a5f] focus:ring-2 focus:ring-[#1e3a5f]/20 transition-all text-sm">
-                            </div>
-                            
                             <!-- Attachment Filter -->
                             <div>
                                 <label class="block text-sm font-medium text-gray-700 mb-2">
@@ -746,12 +1426,13 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
                     </form>
                     
                     <!-- Active Filters Display -->
-                    <div id="activeFilters" class="mt-4 flex flex-wrap gap-2">
-                        <!-- Active filters will be displayed here via JavaScript -->
-                    </div>
+                    <div id="activeFilters" class="mt-4 flex flex-wrap gap-2"></div>
                 </div>
-                
-                <!-- Excuses Table -->
+            </div>
+            <?php endif; ?>
+            
+            <!-- Excuses Table -->
+            <div class="bg-white rounded-xl shadow-lg border border-gray-200 overflow-hidden">
                 <div class="table-container">
                     <table class="w-full" id="excusesTable">
                         <thead class="bg-gray-50 sticky top-0 z-10">
@@ -759,14 +1440,15 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
                                 <th class="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">
                                     <div class="flex items-center gap-2">
                                         <input type="checkbox" id="selectAll" class="w-4 h-4 rounded border-gray-300 text-[#1e3a5f] focus:ring-[#1e3a5f]">
-                                        <span>Requester</span>
+                                        <span>Name</span>
                                     </div>
                                 </th>
-                                <th class="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Type & Reason</th>
-                                <th class="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Unit Assignment</th>
+                                <th class="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Type / Reason</th>
+                                <th class="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Event</th>
+                                <th class="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Company & Platoon</th>
                                 <th class="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Date Filed</th>
                                 <th class="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Status</th>
-                                <th class="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Attachment</th>
+                                <th class="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Attachments</th>
                                 <th class="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Actions</th>
                             </tr>
                         </thead>
@@ -782,167 +1464,137 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
                             $platoon = isset($_GET['platoon']) && $_GET['platoon'] !== '' ? $_GET['platoon'] : null;
                             $company = isset($_GET['company']) && $_GET['company'] !== '' ? $_GET['company'] : null;
                             $status = isset($_GET['status']) && $_GET['status'] !== '' ? $_GET['status'] : null;
-                            $user_type = isset($_GET['user_type']) && $_GET['user_type'] !== '' ? $_GET['user_type'] : null;
                             $course = isset($_GET['course']) && $_GET['course'] !== '' ? $_GET['course'] : null;
+                            $event_id = isset($_GET['event_id']) && $_GET['event_id'] !== '' ? $_GET['event_id'] : null;
                             $date_from = isset($_GET['date_from']) ? $_GET['date_from'] : null;
                             $date_to = isset($_GET['date_to']) ? $_GET['date_to'] : null;
                             $attachment = isset($_GET['attachment']) ? $_GET['attachment'] : null;
                             
                             // Build cadet query
-                            $cadet_query = "SELECT 
+                            $query = "SELECT 
                                 ce.*, 
                                 ca.first_name, ca.last_name, ca.middle_name, ca.username,
                                 ca.platoon, ca.company, ca.course,
-                                'cadet' as user_type,
-                                ca.id as user_id,
                                 CONCAT(ca.first_name, ' ', ca.last_name) as full_name,
-                                ce.attachment_path
+                                e.id as event_id,
+                                e.event_name,
+                                e.event_date,
+                                (SELECT COUNT(*) FROM event_attendance_summary WHERE event_id = ce.event_id AND cadet_id = ce.cadet_id) as has_attendance
                             FROM cadet_excuses ce
                             JOIN cadet_accounts ca ON ce.cadet_id = ca.id
-                            WHERE (ce.is_archived IS NULL OR ce.is_archived = FALSE)";
+                            LEFT JOIN events e ON ce.event_id = e.id
+                            WHERE 1=1";
                             
-                            $cadet_params = [];
+                            // Add archived filter based on view
+                            if ($show_archived) {
+                                $query .= " AND ce.is_archived = 1";
+                            } else {
+                                $query .= " AND (ce.is_archived IS NULL OR ce.is_archived = 0)";
+                            }
+                            
+                            $params = [];
+                            
                             if ($search !== '%%') {
-                                $cadet_query .= " AND (ca.first_name LIKE ? OR ca.last_name LIKE ? OR CONCAT(ca.first_name, ' ', ca.last_name) LIKE ?)";
-                                $cadet_params[] = $search;
-                                $cadet_params[] = $search;
-                                $cadet_params[] = $search;
+                                $query .= " AND (ca.first_name LIKE ? OR ca.last_name LIKE ? OR CONCAT(ca.first_name, ' ', ca.last_name) LIKE ?)";
+                                $params[] = $search;
+                                $params[] = $search;
+                                $params[] = $search;
                             }
                             if ($platoon) {
-                                $cadet_query .= " AND ca.platoon = ?";
-                                $cadet_params[] = $platoon;
+                                $query .= " AND ca.platoon = ?";
+                                $params[] = $platoon;
                             }
                             if ($company) {
-                                $cadet_query .= " AND ca.company = ?";
-                                $cadet_params[] = $company;
+                                $query .= " AND ca.company = ?";
+                                $params[] = $company;
                             }
                             if ($course) {
-                                $cadet_query .= " AND ca.course = ?";
-                                $cadet_params[] = $course;
+                                $query .= " AND ca.course = ?";
+                                $params[] = $course;
                             }
-                            if ($status) {
-                                $cadet_query .= " AND ce.status = ?";
-                                $cadet_params[] = $status;
+                            if ($event_id) {
+                                $query .= " AND ce.event_id = ?";
+                                $params[] = $event_id;
                             }
-                            if ($date_from) {
-                                $cadet_query .= " AND DATE(ce.created_at) >= ?";
-                                $cadet_params[] = $date_from;
-                            }
-                            if ($date_to) {
-                                $cadet_query .= " AND DATE(ce.created_at) <= ?";
-                                $cadet_params[] = $date_to;
-                            }
-                            if ($attachment === 'with') {
-                                $cadet_query .= " AND ce.attachment_path IS NOT NULL AND ce.attachment_path != ''";
-                            } elseif ($attachment === 'without') {
-                                $cadet_query .= " AND (ce.attachment_path IS NULL OR ce.attachment_path = '')";
-                            }
-                            
-                            // Build MP query
-                            $mp_query = "SELECT 
-                                me.*, 
-                                ma.first_name, ma.last_name, ma.middle_name, ma.username,
-                                ma.platoon, ma.company,
-                                '' as course,
-                                'mp' as user_type,
-                                ma.id as user_id,
-                                CONCAT(ma.first_name, ' ', ma.last_name) as full_name,
-                                me.attachment_path
-                            FROM mp_excuses me
-                            JOIN mp_accounts ma ON me.mp_id = ma.id
-                            WHERE (me.is_archived IS NULL OR me.is_archived = FALSE)";
-                            
-                            $mp_params = [];
-                            if ($search !== '%%') {
-                                $mp_query .= " AND (ma.first_name LIKE ? OR ma.last_name LIKE ? OR CONCAT(ma.first_name, ' ', ma.last_name) LIKE ?)";
-                                $mp_params[] = $search;
-                                $mp_params[] = $search;
-                                $mp_params[] = $search;
-                            }
-                            if ($platoon) {
-                                $mp_query .= " AND ma.platoon = ?";
-                                $mp_params[] = $platoon;
-                            }
-                            if ($company) {
-                                $mp_query .= " AND ma.company = ?";
-                                $mp_params[] = $company;
-                            }
-                            if ($status) {
-                                $mp_query .= " AND me.status = ?";
-                                $mp_params[] = $status;
+                            if ($status && !$show_archived) {
+                                $query .= " AND ce.status = ?";
+                                $params[] = $status;
                             }
                             if ($date_from) {
-                                $mp_query .= " AND DATE(me.created_at) >= ?";
-                                $mp_params[] = $date_from;
+                                $query .= " AND DATE(ce.created_at) >= ?";
+                                $params[] = $date_from;
                             }
                             if ($date_to) {
-                                $mp_query .= " AND DATE(me.created_at) <= ?";
-                                $mp_params[] = $date_to;
+                                $query .= " AND DATE(ce.created_at) <= ?";
+                                $params[] = $date_to;
                             }
                             if ($attachment === 'with') {
-                                $mp_query .= " AND me.attachment_path IS NOT NULL AND me.attachment_path != ''";
+                                $query .= " AND ce.attachment_path IS NOT NULL AND ce.attachment_path != '' AND ce.attachment_path != 'null' AND ce.attachment_path != '[]'";
                             } elseif ($attachment === 'without') {
-                                $mp_query .= " AND (me.attachment_path IS NULL OR me.attachment_path = '')";
+                                $query .= " AND (ce.attachment_path IS NULL OR ce.attachment_path = '' OR ce.attachment_path = 'null' OR ce.attachment_path = '[]')";
                             }
                             
-                            // Combine queries based on user_type filter
-                            if ($user_type === 'cadet') {
-                                $combined_query = $cadet_query . " ORDER BY created_at DESC LIMIT ? OFFSET ?";
-                                $stmt = $pdo->prepare($combined_query);
-                                $param_index = 1;
-                                foreach ($cadet_params as $param) {
-                                    $stmt->bindValue($param_index++, $param);
-                                }
-                            } elseif ($user_type === 'mp') {
-                                $combined_query = $mp_query . " ORDER BY created_at DESC LIMIT ? OFFSET ?";
-                                $stmt = $pdo->prepare($combined_query);
-                                $param_index = 1;
-                                foreach ($mp_params as $param) {
-                                    $stmt->bindValue($param_index++, $param);
-                                }
-                            } else {
-                                $combined_query = "($cadet_query) UNION ALL ($mp_query) ORDER BY created_at DESC LIMIT ? OFFSET ?";
-                                $stmt = $pdo->prepare($combined_query);
-                                $param_index = 1;
-                                foreach ($cadet_params as $param) {
-                                    $stmt->bindValue($param_index++, $param);
-                                }
-                                foreach ($mp_params as $param) {
-                                    $stmt->bindValue($param_index++, $param);
-                                }
-                            }
+                            // Add pagination
+                            $query .= " ORDER BY ce.created_at DESC LIMIT ? OFFSET ?";
                             
-                            // Bind limit and offset
+                            $stmt = $pdo->prepare($query);
+                            
+                            // Bind parameters
+                            $param_index = 1;
+                            foreach ($params as $param) {
+                                $stmt->bindValue($param_index++, $param);
+                            }
                             $stmt->bindValue($param_index++, $limit, PDO::PARAM_INT);
                             $stmt->bindValue($param_index++, $offset, PDO::PARAM_INT);
                             
                             $stmt->execute();
                             $excuses = $stmt->fetchAll();
-                            
+                                            
                             if (empty($excuses)): ?>
                                 <tr>
-                                    <td colspan="7" class="px-6 py-16">
+                                    <td colspan="8" class="px-6 py-16">
                                         <div class="empty-state">
                                             <div class="mx-auto w-24 h-24 mb-6 rounded-full bg-gradient-to-br from-gray-100 to-gray-200 flex items-center justify-center">
                                                 <i class="fas fa-file-signature text-gray-400 text-4xl"></i>
                                             </div>
-                                            <h3 class="text-xl font-semibold text-gray-900 mb-2">No Excuse Requests Found</h3>
+                                            <h3 class="text-xl font-semibold text-gray-900 mb-2">
+                                                <?php echo $show_archived ? 'No Excuses in Trash' : 'No Excuse Requests Found'; ?>
+                                            </h3>
                                             <p class="text-gray-600 max-w-md mx-auto mb-8">
-                                                No excuse requests match your current filters. Try adjusting your search criteria or clear filters to see all requests.
+                                                <?php echo $show_archived 
+                                                    ? 'The trash is empty. Deleted excuses will appear here.' 
+                                                    : 'No excuse requests match your current filters. Try adjusting your search criteria or clear filters to see all requests.'; ?>
                                             </p>
+                                            <?php if (!$show_archived): ?>
                                             <button onclick="resetAllFilters()" class="inline-flex items-center gap-2 px-6 py-3 bg-[#1e3a5f] text-white rounded-xl hover:bg-[#2d5a7a] transition-all">
                                                 <i class="fas fa-undo-alt"></i>
                                                 Clear All Filters
                                             </button>
+                                            <?php endif; ?>
                                         </div>
                                     </td>
                                 </tr>
                             <?php else: ?>
-                                <?php foreach ($excuses as $excuse): ?>
-                                    <tr class="excuse-card hover:bg-gray-50/50 transition-all" data-excuse-id="<?php echo $excuse['id']; ?>" data-user-type="<?php echo $excuse['user_type']; ?>">
+                                <?php foreach ($excuses as $excuse): 
+                                    // Parse attachment paths
+                                    $attachments = [];
+                                    $attachment_count = 0;
+                                    if (!empty($excuse['attachment_path'])) {
+                                        $decoded = json_decode($excuse['attachment_path'], true);
+                                        if (is_array($decoded)) {
+                                            $attachments = $decoded;
+                                            $attachment_count = count($attachments);
+                                        } elseif (is_string($excuse['attachment_path']) && $excuse['attachment_path'] !== 'null' && $excuse['attachment_path'] !== '') {
+                                            // Backward compatibility for single attachment
+                                            $attachments = [$excuse['attachment_path']];
+                                            $attachment_count = 1;
+                                        }
+                                    }
+                                ?>
+                                    <tr class="excuse-card hover:bg-gray-50/50 transition-all <?php echo $excuse['is_archived'] ? 'archived' : ''; ?>" data-excuse-id="<?php echo $excuse['id']; ?>">
                                         <td class="px-6 py-4">
                                             <div class="flex items-start gap-3">
-                                                <input type="checkbox" class="row-checkbox w-4 h-4 mt-2 rounded border-gray-300 text-[#1e3a5f] focus:ring-[#1e3a5f]">
+                                                <input type="checkbox" class="row-checkbox w-4 h-4 mt-2 rounded border-gray-300 text-[#1e3a5f] focus:ring-[#1e3a5f]" value="<?php echo $excuse['id']; ?>" <?php echo (!$show_archived && $excuse['is_archived']) ? 'disabled' : ''; ?>>
                                                 <div>
                                                     <div class="flex items-center gap-2">
                                                         <div class="w-10 h-10 rounded-full bg-gradient-to-br from-[#1e3a5f] to-[#2d5a7a] flex items-center justify-center text-white font-semibold text-sm shadow-lg">
@@ -951,12 +1603,20 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
                                                         <div>
                                                             <div class="font-semibold text-gray-900">
                                                                 <?php echo htmlspecialchars($excuse['first_name'] . ' ' . $excuse['last_name']); ?>
+                                                                <?php if (!$show_archived && $excuse['status'] === 'approved' && !empty($excuse['event_id']) && $excuse['has_attendance'] == 0): ?>
+                                                                    <span class="auto-excused-badge" title="Attendance will be marked as excused upon approval">
+                                                                        <i class="fas fa-clock"></i> Pending Attendance
+                                                                    </span>
+                                                                <?php elseif (!$show_archived && $excuse['status'] === 'approved' && !empty($excuse['event_id']) && $excuse['has_attendance'] > 0): ?>
+                                                                    <span class="auto-excused-badge" title="Attendance marked as excused">
+                                                                        <i class="fas fa-check"></i> Excused
+                                                                    </span>
+                                                                <?php endif; ?>
                                                             </div>
                                                             <div class="flex items-center gap-2 mt-1">
-                                                                <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium 
-                                                                    <?php echo $excuse['user_type'] === 'cadet' ? 'bg-blue-100 text-blue-700' : 'bg-indigo-100 text-indigo-700'; ?>">
-                                                                    <i class="fas <?php echo $excuse['user_type'] === 'cadet' ? 'fa-user-graduate' : 'fa-user-shield'; ?> mr-1"></i>
-                                                                    <?php echo strtoupper($excuse['user_type']); ?>
+                                                                <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-blue-100 text-blue-700">
+                                                                    <i class="fas fa-user-graduate mr-1"></i>
+                                                                    CADET
                                                                 </span>
                                                                 <span class="text-xs text-gray-500">
                                                                     @<?php echo htmlspecialchars($excuse['username']); ?>
@@ -985,7 +1645,33 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
                                             </div>
                                         </td>
                                         <td class="px-6 py-4">
+                                            <?php if (!empty($excuse['event_name'])): ?>
+                                                <div class="event-badge">
+                                                    <i class="fas fa-calendar-day mr-1"></i>
+                                                    <?php echo htmlspecialchars($excuse['event_name']); ?>
+                                                </div>
+                                                <?php if (!empty($excuse['event_date'])): ?>
+                                                    <div class="text-xs text-gray-500 mt-2">
+                                                        <?php echo date('M d, Y', strtotime($excuse['event_date'])); ?>
+                                                    </div>
+                                                <?php endif; ?>
+                                            <?php else: ?>
+                                                <span class="event-warning">
+                                                    <i class="fas fa-exclamation-triangle mr-1"></i>
+                                                    No event specified
+                                                </span>
+                                            <?php endif; ?>
+                                        </td>
+                                        <td class="px-6 py-4">
                                             <div class="space-y-2">
+                                                <div class="flex items-center gap-2">
+                                                    <div class="w-6 h-6 rounded-full bg-indigo-100 flex items-center justify-center">
+                                                        <i class="fas fa-building text-indigo-600 text-xs"></i>
+                                                    </div>
+                                                    <span class="text-sm text-gray-600">
+                                                        <?php echo htmlspecialchars($excuse['company'] ?? 'N/A'); ?> Company
+                                                    </span>
+                                                </div>
                                                 <div class="flex items-center gap-2">
                                                     <div class="w-6 h-6 rounded-full bg-blue-100 flex items-center justify-center">
                                                         <i class="fas fa-flag text-blue-600 text-xs"></i>
@@ -994,15 +1680,7 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
                                                         Platoon <?php echo htmlspecialchars($excuse['platoon'] ?? 'N/A'); ?>
                                                     </span>
                                                 </div>
-                                                <div class="flex items-center gap-2">
-                                                    <div class="w-6 h-6 rounded-full bg-indigo-100 flex items-center justify-center">
-                                                        <i class="fas fa-users text-indigo-600 text-xs"></i>
-                                                    </div>
-                                                    <span class="text-sm text-gray-600">
-                                                        <?php echo htmlspecialchars($excuse['company'] ?? 'N/A'); ?> Company
-                                                    </span>
-                                                </div>
-                                                <?php if ($excuse['user_type'] === 'cadet' && !empty($excuse['course'])): ?>
+                                                <?php if (!empty($excuse['course'])): ?>
                                                     <div class="text-xs text-gray-500 mt-1">
                                                         <i class="fas fa-graduation-cap mr-1"></i>
                                                         <?php echo htmlspecialchars($excuse['course']); ?>
@@ -1034,76 +1712,110 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
                                                         Reviewed: <?php echo date('M d, Y', strtotime($excuse['reviewed_at'])); ?>
                                                     </div>
                                                 <?php endif; ?>
+                                                <?php if ($excuse['is_archived']): ?>
+                                                    <div class="text-xs text-gray-500 mt-1">
+                                                        <i class="fas fa-trash-alt text-gray-400 mr-1"></i>
+                                                        Archived
+                                                    </div>
+                                                <?php endif; ?>
                                             </div>
                                         </td>
                                         <td class="px-6 py-4">
-                                            <?php
-                                            $excuse_status = $excuse['status'] ?? 'pending';
-                                            $status_class = 'status-' . $excuse_status;
-                                            $status_icon = $excuse_status == 'approved' ? 'fa-check-circle' : ($excuse_status == 'pending' ? 'fa-clock' : 'fa-times-circle');
-                                            ?>
-                                            <span class="status-badge <?php echo $status_class; ?>">
-                                                <i class="fas <?php echo $status_icon; ?>"></i>
-                                                <?php echo ucfirst($excuse_status); ?>
-                                            </span>
-                                            
-                                            <?php if ($excuse_status === 'pending'): ?>
-                                                <div class="mt-2">
-                                                    <span class="priority-medium">
-                                                        <i class="fas fa-hourglass-half mr-1"></i>
-                                                        Awaiting Review
-                                                    </span>
-                                                </div>
+                                            <?php if (!$excuse['is_archived']): ?>
+                                                <!-- Status Dropdown for active excuses -->
+                                                <select class="status-dropdown <?php echo $excuse['status']; ?>" 
+                                                        onchange="showStatusUpdateModal(this.value, <?php echo $excuse['id']; ?>, '<?php echo htmlspecialchars($excuse['first_name'] . ' ' . $excuse['last_name']); ?>', '<?php echo htmlspecialchars($excuse['event_id']); ?>')"
+                                                        data-current-status="<?php echo $excuse['status']; ?>">
+                                                    <option value="pending" <?php echo $excuse['status'] == 'pending' ? 'selected' : ''; ?>>Pending</option>
+                                                    <option value="approved" <?php echo $excuse['status'] == 'approved' ? 'selected' : ''; ?>>Approved</option>
+                                                    <option value="denied" <?php echo $excuse['status'] == 'denied' ? 'selected' : ''; ?>>Denied</option>
+                                                </select>
+                                                <?php if ($excuse['status'] === 'approved' && !empty($excuse['event_id'])): ?>
+                                                    <div class="text-xs text-green-600 mt-2 flex items-center gap-1">
+                                                        <i class="fas fa-check-circle"></i>
+                                                        Attendance will be marked as excused
+                                                    </div>
+                                                <?php endif; ?>
+                                            <?php else: ?>
+                                                <!-- Status badge for archived excuses -->
+                                                <span class="status-badge status-archived">
+                                                    <i class="fas fa-trash-alt"></i>
+                                                    Archived
+                                                </span>
                                             <?php endif; ?>
                                         </td>
                                         <td class="px-6 py-4">
-                                            <?php if (!empty($excuse['attachment_path'])): ?>
-                                                <button onclick="viewAttachment('<?php echo htmlspecialchars('../../uploads/excuses/' . $excuse['attachment_path']); ?>', '<?php echo htmlspecialchars($excuse['first_name'] . ' ' . $excuse['last_name']); ?>')" 
-                                                        class="flex items-center gap-2 px-3 py-2 bg-blue-50 hover:bg-blue-100 rounded-lg transition-all group">
-                                                    <div class="relative">
-                                                        <i class="fas fa-paperclip text-blue-600 group-hover:scale-110 transition-transform"></i>
+                                            <?php if ($attachment_count > 0): ?>
+                                                <div class="flex flex-col items-start gap-2">
+                                                    <span class="attachment-count-badge">
+                                                        <i class="fas fa-paperclip"></i>
+                                                        <?php echo $attachment_count; ?> image<?php echo $attachment_count > 1 ? 's' : ''; ?>
+                                                    </span>
+                                                    <div class="attachment-gallery">
                                                         <?php 
-                                                        $ext = pathinfo($excuse['attachment_path'], PATHINFO_EXTENSION);
-                                                        if ($ext === 'pdf'): ?>
-                                                            <i class="fas fa-file-pdf text-xs text-red-500 absolute -bottom-1 -right-1"></i>
-                                                        <?php elseif (in_array($ext, ['jpg', 'jpeg', 'png', 'gif'])): ?>
-                                                            <i class="fas fa-file-image text-xs text-green-500 absolute -bottom-1 -right-1"></i>
-                                                        <?php else: ?>
-                                                            <i class="fas fa-file text-xs text-gray-500 absolute -bottom-1 -right-1"></i>
+                                                        $display_count = min(3, $attachment_count);
+                                                        for ($i = 0; $i < $display_count; $i++): 
+                                                            $attachment = $attachments[$i];
+                                                            $file_ext = strtolower(pathinfo($attachment, PATHINFO_EXTENSION));
+                                                            $is_image = in_array($file_ext, ['jpg', 'jpeg', 'png', 'gif']);
+                                                        ?>
+                                                            <?php if ($is_image): ?>
+                                                                <img src="../../uploads/excuses/<?php echo $attachment; ?>" 
+                                                                     alt="Attachment" 
+                                                                     class="attachment-thumbnail"
+                                                                     onclick="viewAttachment('<?php echo '../../uploads/excuses/' . $attachment; ?>', '<?php echo htmlspecialchars($excuse['first_name'] . ' ' . $excuse['last_name']); ?>')"
+                                                                     title="<?php echo $attachment; ?>">
+                                                            <?php else: ?>
+                                                                <div class="w-[50px] h-[50px] rounded-lg bg-gray-100 flex items-center justify-center cursor-pointer hover:bg-gray-200 transition-all"
+                                                                     onclick="viewAttachment('<?php echo '../../uploads/excuses/' . $attachment; ?>', '<?php echo htmlspecialchars($excuse['first_name'] . ' ' . $excuse['last_name']); ?>')"
+                                                                     title="<?php echo $attachment; ?>">
+                                                                    <i class="fas fa-file text-gray-500 text-xl"></i>
+                                                                </div>
+                                                            <?php endif; ?>
+                                                        <?php endfor; ?>
+                                                        
+                                                        <?php if ($attachment_count > 3): ?>
+                                                            <div class="w-[50px] h-[50px] rounded-lg bg-gray-100 flex items-center justify-center cursor-pointer hover:bg-gray-200 transition-all"
+                                                                 onclick="viewAllAttachments(<?php echo htmlspecialchars(json_encode($attachments)); ?>, '<?php echo htmlspecialchars($excuse['first_name'] . ' ' . $excuse['last_name']); ?>')"
+                                                                 title="View all <?php echo $attachment_count; ?> images">
+                                                                <span class="text-sm font-bold text-gray-600">+<?php echo $attachment_count - 3; ?></span>
+                                                            </div>
                                                         <?php endif; ?>
                                                     </div>
-                                                    <span class="text-sm font-medium text-blue-700">View File</span>
-                                                </button>
+                                                </div>
                                             <?php else: ?>
                                                 <span class="text-sm text-gray-400 flex items-center gap-2">
                                                     <i class="fas fa-paperclip"></i>
-                                                    No attachment
+                                                    No attachments
                                                 </span>
                                             <?php endif; ?>
                                         </td>
                                         <td class="px-6 py-4">
                                             <div class="flex items-center gap-2">
-                                                <?php if (($excuse['status'] ?? 'pending') === 'pending'): ?>
-                                                    <button onclick="showApproveModal(<?php echo $excuse['id']; ?>, '<?php echo $excuse['user_type']; ?>', '<?php echo htmlspecialchars($excuse['first_name'] . ' ' . $excuse['last_name']); ?>')"
-                                                            class="p-2 bg-gradient-to-r from-green-500 to-green-600 text-white rounded-lg hover:from-green-600 hover:to-green-700 transition-all shadow-sm hover:shadow-md"
-                                                            title="Approve">
-                                                        <i class="fas fa-check"></i>
-                                                    </button>
-                                                    <button onclick="showDenyModal(<?php echo $excuse['id']; ?>, '<?php echo $excuse['user_type']; ?>', '<?php echo htmlspecialchars($excuse['first_name'] . ' ' . $excuse['last_name']); ?>')"
-                                                            class="p-2 bg-gradient-to-r from-red-500 to-red-600 text-white rounded-lg hover:from-red-600 hover:to-red-700 transition-all shadow-sm hover:shadow-md"
-                                                            title="Deny">
-                                                        <i class="fas fa-times"></i>
-                                                    </button>
-                                                <?php else: ?>
-                                                    <span class="px-3 py-1.5 bg-gray-100 text-gray-600 rounded-lg text-xs font-medium">
-                                                        <?php echo ($excuse['status'] ?? '') === 'approved' ? 'Approved' : 'Denied'; ?>
-                                                    </span>
-                                                <?php endif; ?>
-                                                <button onclick="viewDetails(<?php echo $excuse['id']; ?>, '<?php echo $excuse['user_type']; ?>')"
-                                                        class="p-2 bg-gray-100 text-gray-600 rounded-lg hover:bg-gray-200 transition-all"
+                                                <button onclick="viewDetails(<?php echo $excuse['id']; ?>)"
+                                                        class="p-2 bg-gray-100 text-gray-600 rounded-lg hover:bg-gray-200 transition-all action-button"
                                                         title="View Details">
                                                     <i class="fas fa-eye"></i>
                                                 </button>
+                                                
+                                                <?php if (!$excuse['is_archived']): ?>
+                                                    <button onclick="showDeleteModal(<?php echo $excuse['id']; ?>, '<?php echo htmlspecialchars($excuse['first_name'] . ' ' . $excuse['last_name']); ?>', false)"
+                                                            class="p-2 bg-gradient-to-r from-yellow-500 to-yellow-600 text-white rounded-lg hover:from-yellow-600 hover:to-yellow-700 transition-all shadow-sm hover:shadow-md action-button"
+                                                            title="Move to Trash">
+                                                        <i class="fas fa-trash-alt"></i>
+                                                    </button>
+                                                <?php else: ?>
+                                                    <button onclick="showRestoreModal(<?php echo $excuse['id']; ?>, '<?php echo htmlspecialchars($excuse['first_name'] . ' ' . $excuse['last_name']); ?>')"
+                                                            class="p-2 bg-gradient-to-r from-green-600 to-emerald-700 text-white rounded-lg hover:from-green-700 hover:to-emerald-800 transition-all shadow-sm hover:shadow-md action-button"
+                                                            title="Restore">
+                                                        <i class="fas fa-undo"></i>
+                                                    </button>
+                                                    <button onclick="showDeleteModal(<?php echo $excuse['id']; ?>, '<?php echo htmlspecialchars($excuse['first_name'] . ' ' . $excuse['last_name']); ?>', true)"
+                                                            class="p-2 bg-gradient-to-r from-red-600 to-red-700 text-white rounded-lg hover:from-red-700 hover:to-red-800 transition-all shadow-sm hover:shadow-md action-button delete-button"
+                                                            title="Permanently Delete">
+                                                        <i class="fas fa-trash"></i>
+                                                    </button>
+                                                <?php endif; ?>
                                             </div>
                                         </td>
                                     </tr>
@@ -1124,12 +1836,22 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
                         
                         <div class="h-4 w-px bg-gray-300"></div>
                         
+                        <?php if (!$show_archived): ?>
                         <select id="bulkAction" class="text-sm border-2 border-gray-200 rounded-lg px-3 py-1.5 focus:border-[#1e3a5f] focus:ring-2 focus:ring-[#1e3a5f]/20">
                             <option value="">Bulk Actions</option>
                             <option value="approve">Approve Selected</option>
                             <option value="deny">Deny Selected</option>
-                            <option value="export">Export Selected</option>
+                            <option value="delete">Move to Trash</option>
                         </select>
+                        <?php else: ?>
+                        <select id="bulkAction" class="text-sm border-2 border-gray-200 rounded-lg px-3 py-1.5 focus:border-[#1e3a5f] focus:ring-2 focus:ring-[#1e3a5f]/20">
+                            <option value="">Bulk Actions</option>
+                            <option value="restore_all">Restore All</option>
+                            <option value="delete">Permanently Delete</option>
+                        </select>
+                        <input type="hidden" id="permanentDelete" value="1">
+                        <?php endif; ?>
+                        
                         <button onclick="executeBulkAction()" class="px-4 py-1.5 bg-[#1e3a5f] text-white rounded-lg text-sm hover:bg-[#2d5a7a] transition-all">
                             Apply
                         </button>
@@ -1138,41 +1860,45 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
                     <!-- Pagination -->
                     <?php
                     // Get total count for pagination
-                    if ($user_type === 'cadet') {
-                        $count_query = "SELECT COUNT(*) FROM cadet_excuses WHERE (is_archived IS NULL OR is_archived = FALSE)";
-                        $count_params = [];
-                        if ($search !== '%%') {
-                            $count_query = "SELECT COUNT(*) FROM cadet_excuses ce JOIN cadet_accounts ca ON ce.cadet_id = ca.id WHERE (ce.is_archived IS NULL OR ce.is_archived = FALSE) AND (ca.first_name LIKE ? OR ca.last_name LIKE ? OR CONCAT(ca.first_name, ' ', ca.last_name) LIKE ?)";
-                        }
-                    } elseif ($user_type === 'mp') {
-                        $count_query = "SELECT COUNT(*) FROM mp_excuses WHERE (is_archived IS NULL OR is_archived = FALSE)";
-                        if ($search !== '%%') {
-                            $count_query = "SELECT COUNT(*) FROM mp_excuses me JOIN mp_accounts ma ON me.mp_id = ma.id WHERE (me.is_archived IS NULL OR me.is_archived = FALSE) AND (ma.first_name LIKE ? OR ma.last_name LIKE ? OR CONCAT(ma.first_name, ' ', ma.last_name) LIKE ?)";
-                        }
+                    $count_query = "SELECT COUNT(*) FROM cadet_excuses ce 
+                                    JOIN cadet_accounts ca ON ce.cadet_id = ca.id 
+                                    WHERE 1=1";
+                    
+                    if ($show_archived) {
+                        $count_query .= " AND ce.is_archived = 1";
                     } else {
-                        $count_query = "SELECT COUNT(*) FROM (
-                            SELECT id FROM cadet_excuses WHERE (is_archived IS NULL OR is_archived = FALSE)
-                            UNION ALL
-                            SELECT id FROM mp_excuses WHERE (is_archived IS NULL OR is_archived = FALSE)
-                        ) as total";
-                        if ($search !== '%%') {
-                            $count_query = "SELECT COUNT(*) FROM (
-                                SELECT ce.id FROM cadet_excuses ce JOIN cadet_accounts ca ON ce.cadet_id = ca.id WHERE (ce.is_archived IS NULL OR ce.is_archived = FALSE) AND (ca.first_name LIKE ? OR ca.last_name LIKE ? OR CONCAT(ca.first_name, ' ', ca.last_name) LIKE ?)
-                                UNION ALL
-                                SELECT me.id FROM mp_excuses me JOIN mp_accounts ma ON me.mp_id = ma.id WHERE (me.is_archived IS NULL OR me.is_archived = FALSE) AND (ma.first_name LIKE ? OR ma.last_name LIKE ? OR CONCAT(ma.first_name, ' ', ma.last_name) LIKE ?)
-                            ) as total";
-                        }
+                        $count_query .= " AND (ce.is_archived IS NULL OR ce.is_archived = 0)";
                     }
                     
+                    $count_params = [];
                     if ($search !== '%%') {
+                        $count_query .= " AND (ca.first_name LIKE ? OR ca.last_name LIKE ? OR CONCAT(ca.first_name, ' ', ca.last_name) LIKE ?)";
+                        $count_params = [$search, $search, $search];
+                    }
+                    if ($platoon) {
+                        $count_query .= " AND ca.platoon = ?";
+                        $count_params[] = $platoon;
+                    }
+                    if ($company) {
+                        $count_query .= " AND ca.company = ?";
+                        $count_params[] = $company;
+                    }
+                    if ($course) {
+                        $count_query .= " AND ca.course = ?";
+                        $count_params[] = $course;
+                    }
+                    if ($event_id) {
+                        $count_query .= " AND ce.event_id = ?";
+                        $count_params[] = $event_id;
+                    }
+                    if ($status && !$show_archived) {
+                        $count_query .= " AND ce.status = ?";
+                        $count_params[] = $status;
+                    }
+                    
+                    if (!empty($count_params)) {
                         $stmt = $pdo->prepare($count_query);
-                        if ($user_type === 'cadet') {
-                            $stmt->execute([$search, $search, $search]);
-                        } elseif ($user_type === 'mp') {
-                            $stmt->execute([$search, $search, $search]);
-                        } else {
-                            $stmt->execute([$search, $search, $search, $search, $search, $search]);
-                        }
+                        $stmt->execute($count_params);
                         $total_items = $stmt->fetchColumn();
                     } else {
                         $total_items = $pdo->query($count_query)->fetchColumn();
@@ -1183,7 +1909,7 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
                     
                     <div class="flex items-center gap-2">
                         <span class="text-sm text-gray-700">
-                            Page <?php echo $page; ?> of <?php echo $total_pages; ?>
+                            Page <?php echo $page; ?> of <?php echo max(1, $total_pages); ?>
                         </span>
                         <div class="flex items-center gap-1">
                             <?php if ($page > 1): ?>
@@ -1206,25 +1932,28 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
         </main>
     </div>
     
-    <!-- Approve Modal -->
-    <div id="approveModal" class="fixed inset-0 bg-gray-900/50 backdrop-blur-sm overflow-y-auto h-full w-full hidden z-50">
+    <!-- Status Update Modal -->
+    <div id="statusUpdateModal" class="fixed inset-0 bg-gray-900/50 backdrop-blur-sm overflow-y-auto h-full w-full hidden z-50">
         <div class="relative top-20 mx-auto p-5 w-full max-w-md modal-content">
             <div class="bg-white rounded-2xl shadow-2xl overflow-hidden">
                 <div class="p-6">
                     <div class="text-center">
-                        <div class="mx-auto flex items-center justify-center h-20 w-20 rounded-full bg-gradient-to-r from-green-100 to-emerald-100 mb-4">
-                            <i class="fas fa-check-circle text-green-600 text-4xl"></i>
+                        <div class="mx-auto flex items-center justify-center h-20 w-20 rounded-full bg-gradient-to-r from-blue-100 to-indigo-100 mb-4">
+                            <i class="fas fa-edit text-blue-600 text-4xl"></i>
                         </div>
-                        <h3 class="text-xl font-bold text-gray-900 mb-2">Approve Excuse Request</h3>
-                        <p class="text-gray-600 mb-6" id="approveMessage">
-                            Are you sure you want to approve this excuse request?
+                        <h3 class="text-xl font-bold text-gray-900 mb-2" id="statusModalTitle">Update Status</h3>
+                        <p class="text-gray-600 mb-6" id="statusModalMessage">
+                            Are you sure you want to update this excuse request status?
                         </p>
+                        <div id="attendanceNotice" class="hidden mb-4 p-3 bg-purple-50 border border-purple-200 rounded-lg text-sm text-purple-700">
+                            <i class="fas fa-info-circle mr-2"></i>
+                            <span id="attendanceNoticeText">Approving this excuse will automatically mark attendance as excused for the associated event.</span>
+                        </div>
                     </div>
                     
-                    <form id="approveForm" method="POST" class="space-y-4">
-                        <input type="hidden" name="excuse_id" id="approveExcuseId">
-                        <input type="hidden" name="user_type" id="approveUserType">
-                        <input type="hidden" name="status" value="approved">
+                    <form id="statusUpdateForm" method="POST" class="space-y-4">
+                        <input type="hidden" name="excuse_id" id="statusExcuseId">
+                        <input type="hidden" name="status" id="statusValue">
                         <input type="hidden" name="update_excuse_status" value="1">
                         
                         <div>
@@ -1232,25 +1961,25 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
                                 <i class="fas fa-pen mr-1"></i>
                                 Remarks (Optional)
                             </label>
-                            <textarea name="remarks" rows="3"
-                                      class="w-full px-4 py-3 border-2 border-gray-200 rounded-xl focus:border-green-500 focus:ring-2 focus:ring-green-500/20 transition-all text-sm"
-                                      placeholder="Add any approval notes or conditions..."></textarea>
+                            <textarea name="remarks" id="statusRemarks" rows="3"
+                                      class="w-full px-4 py-3 border-2 border-gray-200 rounded-xl focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 transition-all text-sm"
+                                      placeholder="Add any remarks or notes..."></textarea>
                         </div>
                         
-                        <div class="bg-green-50 rounded-xl p-4 text-sm text-green-700">
+                        <div class="bg-blue-50 rounded-xl p-4 text-sm text-blue-700" id="statusInfo">
                             <i class="fas fa-info-circle mr-2"></i>
-                            Approved excuses will be marked as resolved and the requester will be notified.
+                            <span id="statusInfoText">The status will be updated and the cadet will be notified.</span>
                         </div>
                         
                         <div class="flex gap-3 pt-4">
-                            <button type="button" onclick="closeApproveModal()" 
+                            <button type="button" onclick="closeStatusUpdateModal()" 
                                     class="flex-1 px-4 py-3 border-2 border-gray-300 text-gray-700 rounded-xl hover:bg-gray-50 transition-all font-medium">
                                 Cancel
                             </button>
-                            <button type="submit" 
-                                    class="flex-1 px-4 py-3 bg-gradient-to-r from-green-500 to-green-600 text-white rounded-xl hover:from-green-600 hover:to-green-700 transition-all font-medium shadow-lg">
+                            <button type="submit" id="statusConfirmBtn"
+                                    class="flex-1 px-4 py-3 bg-gradient-to-r from-blue-500 to-indigo-600 text-white rounded-xl hover:from-blue-600 hover:to-indigo-700 transition-all font-medium shadow-lg">
                                 <i class="fas fa-check mr-2"></i>
-                                Confirm Approval
+                                Confirm Update
                             </button>
                         </div>
                     </form>
@@ -1259,51 +1988,122 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
         </div>
     </div>
     
-    <!-- Deny Modal -->
-    <div id="denyModal" class="fixed inset-0 bg-gray-900/50 backdrop-blur-sm overflow-y-auto h-full w-full hidden z-50">
+    <!-- Delete Modal -->
+    <div id="deleteModal" class="fixed inset-0 bg-gray-900/50 backdrop-blur-sm overflow-y-auto h-full w-full hidden z-50">
         <div class="relative top-20 mx-auto p-5 w-full max-w-md modal-content">
             <div class="bg-white rounded-2xl shadow-2xl overflow-hidden">
                 <div class="p-6">
                     <div class="text-center">
                         <div class="mx-auto flex items-center justify-center h-20 w-20 rounded-full bg-gradient-to-r from-red-100 to-rose-100 mb-4">
-                            <i class="fas fa-times-circle text-red-600 text-4xl"></i>
+                            <i class="fas fa-exclamation-triangle text-red-600 text-4xl"></i>
                         </div>
-                        <h3 class="text-xl font-bold text-gray-900 mb-2">Deny Excuse Request</h3>
-                        <p class="text-gray-600 mb-6" id="denyMessage">
-                            Are you sure you want to deny this excuse request?
+                        <h3 class="text-xl font-bold text-gray-900 mb-2" id="deleteModalTitle">Delete Excuse Request</h3>
+                        <p class="text-gray-600 mb-6" id="deleteMessage">
+                            Are you sure you want to delete this excuse request?
                         </p>
                     </div>
                     
-                    <form id="denyForm" method="POST" class="space-y-4">
-                        <input type="hidden" name="excuse_id" id="denyExcuseId">
-                        <input type="hidden" name="user_type" id="denyUserType">
-                        <input type="hidden" name="status" value="denied">
-                        <input type="hidden" name="update_excuse_status" value="1">
+                    <form id="deleteForm" method="POST" class="space-y-4">
+                        <input type="hidden" name="excuse_id" id="deleteExcuseId">
+                        <input type="hidden" name="delete_excuse" value="1">
+                        <input type="hidden" name="permanent" id="deletePermanent" value="0">
                         
-                        <div>
-                            <label class="block text-sm font-medium text-gray-700 mb-2">
-                                <i class="fas fa-pen mr-1"></i>
-                                Reason for Denial <span class="text-red-500">*</span>
-                            </label>
-                            <textarea name="remarks" rows="3" required
-                                      class="w-full px-4 py-3 border-2 border-gray-200 rounded-xl focus:border-red-500 focus:ring-2 focus:ring-red-500/20 transition-all text-sm"
-                                      placeholder="Please provide the reason for denying this request..."></textarea>
-                        </div>
-                        
-                        <div class="bg-red-50 rounded-xl p-4 text-sm text-red-700">
+                        <div id="deleteWarning" class="bg-red-50 rounded-xl p-4 text-sm text-red-700 hidden">
                             <i class="fas fa-exclamation-triangle mr-2"></i>
-                            This action cannot be undone. The requester will be notified of the denial with your remarks.
+                            <span id="deleteWarningText">This action cannot be undone. The excuse request will be permanently deleted.</span>
                         </div>
                         
                         <div class="flex gap-3 pt-4">
-                            <button type="button" onclick="closeDenyModal()" 
+                            <button type="button" onclick="closeDeleteModal()" 
                                     class="flex-1 px-4 py-3 border-2 border-gray-300 text-gray-700 rounded-xl hover:bg-gray-50 transition-all font-medium">
                                 Cancel
                             </button>
-                            <button type="submit" 
+                            <button type="submit" id="deleteConfirmBtn"
                                     class="flex-1 px-4 py-3 bg-gradient-to-r from-red-500 to-red-600 text-white rounded-xl hover:from-red-600 hover:to-red-700 transition-all font-medium shadow-lg">
-                                <i class="fas fa-times mr-2"></i>
-                                Deny Request
+                                <i class="fas fa-trash mr-2"></i>
+                                <span id="deleteBtnText">Move to Trash</span>
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Restore Modal -->
+    <div id="restoreModal" class="fixed inset-0 bg-gray-900/50 backdrop-blur-sm overflow-y-auto h-full w-full hidden z-50">
+        <div class="relative top-20 mx-auto p-5 w-full max-w-md modal-content">
+            <div class="bg-white rounded-2xl shadow-2xl overflow-hidden">
+                <div class="p-6">
+                    <div class="text-center">
+                        <div class="mx-auto flex items-center justify-center h-20 w-20 rounded-full bg-gradient-to-r from-green-100 to-emerald-100 mb-4">
+                            <i class="fas fa-rotate-left text-green-700 text-4xl"></i>
+                        </div>
+                        <h3 class="text-xl font-bold text-gray-900 mb-2">Restore Excuse Request</h3>
+                        <p class="text-gray-600 mb-6" id="restoreMessage">
+                            Are you sure you want to restore this excuse request from trash?
+                        </p>
+                    </div>
+
+                    <form id="restoreForm" method="POST" class="space-y-4">
+                        <input type="hidden" name="excuse_id" id="restoreExcuseId">
+                        <input type="hidden" name="restore_excuse" value="1">
+
+                        <div class="bg-green-50 rounded-xl p-4 text-sm text-green-800">
+                            <i class="fas fa-circle-info mr-2"></i>
+                            The excuse request will be returned to the active list.
+                        </div>
+
+                        <div class="flex gap-3 pt-4">
+                            <button type="button" onclick="closeRestoreModal()"
+                                    class="flex-1 px-4 py-3 border-2 border-gray-300 text-gray-700 rounded-xl hover:bg-gray-50 transition-all font-medium">
+                                Cancel
+                            </button>
+                            <button type="submit"
+                                    class="flex-1 px-4 py-3 bg-gradient-to-r from-green-600 to-emerald-700 text-white rounded-xl hover:from-green-700 hover:to-emerald-800 transition-all font-medium shadow-lg">
+                                <i class="fas fa-undo mr-2"></i>
+                                Restore
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Bulk Restore All Modal -->
+    <div id="bulkRestoreAllModal" class="fixed inset-0 bg-gray-900/50 backdrop-blur-sm overflow-y-auto h-full w-full hidden z-50">
+        <div class="relative top-20 mx-auto p-5 w-full max-w-md modal-content">
+            <div class="bg-white rounded-2xl shadow-2xl overflow-hidden">
+                <div class="p-6">
+                    <div class="text-center">
+                        <div class="mx-auto flex items-center justify-center h-20 w-20 rounded-full bg-gradient-to-r from-green-100 to-emerald-100 mb-4">
+                            <i class="fas fa-rotate-left text-green-700 text-4xl"></i>
+                        </div>
+                        <h3 class="text-xl font-bold text-gray-900 mb-2">Restore Selected Requests</h3>
+                        <p class="text-gray-600 mb-6" id="bulkRestoreAllMessage">
+                            Are you sure you want to restore the selected excuse requests from trash?
+                        </p>
+                    </div>
+
+                    <form id="bulkRestoreAllForm" method="POST" action="excuse_management.php?show_archived=1" class="space-y-4">
+                        <input type="hidden" name="bulk_action" value="restore_all">
+                        <div id="bulkRestoreAllIds"></div>
+
+                        <div class="bg-green-50 rounded-xl p-4 text-sm text-green-800">
+                            <i class="fas fa-circle-info mr-2"></i>
+                            Selected excuse requests will be returned to the active list.
+                        </div>
+
+                        <div class="flex gap-3 pt-4">
+                            <button type="button" onclick="closeBulkRestoreAllModal()"
+                                    class="flex-1 px-4 py-3 border-2 border-gray-300 text-gray-700 rounded-xl hover:bg-gray-50 transition-all font-medium">
+                                Cancel
+                            </button>
+                            <button type="submit"
+                                    class="flex-1 px-4 py-3 bg-gradient-to-r from-green-600 to-emerald-700 text-white rounded-xl hover:from-green-700 hover:to-emerald-800 transition-all font-medium shadow-lg">
+                                <i class="fas fa-undo mr-2"></i>
+                                Restore Selected
                             </button>
                         </div>
                     </form>
@@ -1367,34 +2167,39 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
             </div>
         </div>
     </div>
+
+    <!-- Multiple Attachments View Modal -->
+    <div id="multipleAttachmentsModal" class="fixed inset-0 bg-gray-900/75 backdrop-blur-sm overflow-y-auto h-full w-full hidden z-50">
+        <div class="relative top-10 mx-auto p-5 w-full max-w-4xl modal-content">
+            <div class="bg-white rounded-2xl shadow-2xl overflow-hidden">
+                <div class="bg-gray-50 px-6 py-4 border-b border-gray-200 flex items-center justify-between">
+                    <h3 class="text-lg font-semibold text-gray-900 flex items-center gap-2">
+                        <i class="fas fa-images text-[#1e3a5f]"></i>
+                        All Attachments - <span id="multiAttachmentUserName" class="font-bold"></span>
+                    </h3>
+                    <button onclick="closeMultipleAttachmentsModal()" class="text-gray-500 hover:text-gray-700">
+                        <i class="fas fa-times text-xl"></i>
+                    </button>
+                </div>
+                <div class="p-6 max-h-[70vh] overflow-y-auto" id="multipleAttachmentsContent">
+                    <!-- Content will be loaded dynamically -->
+                </div>
+                <div class="bg-gray-50 px-6 py-4 border-t border-gray-200 flex justify-end">
+                    <button onclick="closeMultipleAttachmentsModal()" class="px-4 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-100 transition-all">
+                        Close
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
     
     <script>
         // Global variables for current attachment
         let currentAttachmentPath = '';
         let currentAttachmentUser = '';
-        
-        // Tab switching functionality
-        function switchTab(tab) {
-            // Update active tab UI
-            document.querySelectorAll('.nav-tab').forEach(t => t.classList.remove('active'));
-            document.getElementById(`tab-${tab}`).classList.add('active');
-            
-            // Update URL parameter
-            let params = new URLSearchParams(window.location.search);
-            if (tab === 'all') {
-                params.delete('user_type');
-                params.delete('status');
-            } else if (tab === 'pending') {
-                params.delete('user_type');
-                params.set('status', 'pending');
-            } else {
-                params.set('user_type', tab);
-                params.delete('status');
-            }
-            params.set('page', '1');
-            
-            window.location.href = 'excuse_management.php?' + params.toString();
-        }
+        let currentDeleteId = '';
+        let currentDeleteName = '';
+        let currentDeletePermanent = false;
         
         // Apply filters
         function applyFilters() {
@@ -1430,6 +2235,10 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
             }
             if (params.has('course')) {
                 container.innerHTML += `<span class="filter-tag"><i class="fas fa-graduation-cap"></i> ${params.get('course')} <button onclick="removeFilter('course')"><i class="fas fa-times ml-1"></i></button></span>`;
+                count++;
+            }
+            if (params.has('event_id')) {
+                container.innerHTML += `<span class="filter-tag"><i class="fas fa-calendar-alt"></i> Event selected <button onclick="removeFilter('event_id')"><i class="fas fa-times ml-1"></i></button></span>`;
                 count++;
             }
             if (params.has('status')) {
@@ -1511,38 +2320,106 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
             }
         }
         
-        // Modal functions for approve
-        function showApproveModal(id, userType, name) {
-            document.getElementById('approveExcuseId').value = id;
-            document.getElementById('approveUserType').value = userType;
-            document.getElementById('approveMessage').innerHTML = `Are you sure you want to approve the excuse request from <span class="font-bold">${name}</span>?`;
-            document.getElementById('approveModal').classList.remove('hidden');
+        // Modal functions for status update
+        function showStatusUpdateModal(newStatus, id, name, eventId) {
+            const selectElement = event.target;
+            const currentStatus = selectElement ? selectElement.dataset.currentStatus : '';
+            
+            if (newStatus === currentStatus) {
+                showToast('Status is already set to ' + newStatus, 'info');
+                if (selectElement) selectElement.value = currentStatus;
+                return;
+            }
+            
+            document.getElementById('statusExcuseId').value = id;
+            document.getElementById('statusValue').value = newStatus;
+            
+            const statusCapitalized = newStatus.charAt(0).toUpperCase() + newStatus.slice(1);
+            document.getElementById('statusModalTitle').textContent = `Update Status to ${statusCapitalized}`;
+            document.getElementById('statusModalMessage').innerHTML = `Are you sure you want to update the status for <span class="font-bold">${name}</span> to <span class="font-bold">${statusCapitalized}</span>?`;
+            
+            const statusInfo = document.getElementById('statusInfoText');
+            const attendanceNotice = document.getElementById('attendanceNotice');
+            const attendanceNoticeText = document.getElementById('attendanceNoticeText');
+            
+            if (newStatus === 'approved') {
+                statusInfo.textContent = 'Approved excuses will be marked as resolved and the cadet will be notified.';
+                document.getElementById('statusConfirmBtn').className = 'flex-1 px-4 py-3 bg-gradient-to-r from-green-500 to-green-600 text-white rounded-xl hover:from-green-600 hover:to-green-700 transition-all font-medium shadow-lg';
+                
+                if (eventId && eventId !== '' && eventId !== '0' && eventId !== 'null') {
+                    attendanceNotice.classList.remove('hidden');
+                    attendanceNoticeText.textContent = 'Note: Approving this excuse will automatically mark attendance as excused for the associated event.';
+                } else {
+                    attendanceNotice.classList.add('hidden');
+                }
+            } else if (newStatus === 'denied') {
+                statusInfo.textContent = 'Please provide a reason for denial. The cadet will be notified with your remarks.';
+                document.getElementById('statusConfirmBtn').className = 'flex-1 px-4 py-3 bg-gradient-to-r from-red-500 to-red-600 text-white rounded-xl hover:from-red-600 hover:to-red-700 transition-all font-medium shadow-lg';
+                attendanceNotice.classList.add('hidden');
+            } else {
+                statusInfo.textContent = 'The status will be updated and the cadet will be notified.';
+                document.getElementById('statusConfirmBtn').className = 'flex-1 px-4 py-3 bg-gradient-to-r from-yellow-500 to-yellow-600 text-white rounded-xl hover:from-yellow-600 hover:to-yellow-700 transition-all font-medium shadow-lg';
+                attendanceNotice.classList.add('hidden');
+            }
+            
+            document.getElementById('statusRemarks').value = '';
+            document.getElementById('statusUpdateModal').classList.remove('hidden');
         }
         
-        function closeApproveModal() {
-            document.getElementById('approveModal').classList.add('hidden');
-            document.getElementById('approveForm').reset();
+        function closeStatusUpdateModal() {
+            document.getElementById('statusUpdateModal').classList.add('hidden');
+            document.getElementById('statusUpdateForm').reset();
+            document.getElementById('attendanceNotice').classList.add('hidden');
         }
         
-        // Modal functions for deny
-        function showDenyModal(id, userType, name) {
-            document.getElementById('denyExcuseId').value = id;
-            document.getElementById('denyUserType').value = userType;
-            document.getElementById('denyMessage').innerHTML = `Are you sure you want to deny the excuse request from <span class="font-bold">${name}</span>?`;
-            document.getElementById('denyModal').classList.remove('hidden');
+        // Modal functions for delete
+        function showDeleteModal(id, name, permanent) {
+            currentDeleteId = id;
+            currentDeleteName = name;
+            currentDeletePermanent = permanent;
+            
+            document.getElementById('deleteExcuseId').value = id;
+            document.getElementById('deletePermanent').value = permanent ? '1' : '0';
+            
+            if (permanent) {
+                document.getElementById('deleteModalTitle').textContent = 'Permanently Delete Excuse Request';
+                document.getElementById('deleteMessage').innerHTML = `Are you sure you want to permanently delete the excuse request from <span class="font-bold">${name}</span>?`;
+                document.getElementById('deleteWarning').classList.remove('hidden');
+                document.getElementById('deleteWarningText').textContent = 'This action cannot be undone. The excuse request and any attached files will be permanently deleted.';
+                document.getElementById('deleteBtnText').textContent = 'Permanently Delete';
+            } else {
+                document.getElementById('deleteModalTitle').textContent = 'Move to Trash';
+                document.getElementById('deleteMessage').innerHTML = `Are you sure you want to move the excuse request from <span class="font-bold">${name}</span> to trash?`;
+                document.getElementById('deleteWarning').classList.add('hidden');
+                document.getElementById('deleteBtnText').textContent = 'Move to Trash';
+            }
+            
+            document.getElementById('deleteModal').classList.remove('hidden');
         }
         
-        function closeDenyModal() {
-            document.getElementById('denyModal').classList.add('hidden');
-            document.getElementById('denyForm').reset();
+        function closeDeleteModal() {
+            document.getElementById('deleteModal').classList.add('hidden');
+            document.getElementById('deleteForm').reset();
+        }
+
+        // Modal functions for restore
+        function showRestoreModal(id, name) {
+            document.getElementById('restoreExcuseId').value = id;
+            document.getElementById('restoreMessage').innerHTML = `Are you sure you want to restore the excuse request from <span class="font-bold">${name}</span>?`;
+            document.getElementById('restoreModal').classList.remove('hidden');
+        }
+
+        function closeRestoreModal() {
+            document.getElementById('restoreModal').classList.add('hidden');
+            document.getElementById('restoreForm').reset();
         }
         
         // View details function
-        function viewDetails(id, userType) {
+        function viewDetails(id) {
             document.getElementById('detailsModal').classList.remove('hidden');
             
             // AJAX request to get details
-            fetch(`get_excuse_details.php?id=${id}&type=${userType}`)
+            fetch(`get_excuse_details.php?id=${id}`)
                 .then(response => response.text())
                 .then(html => {
                     document.getElementById('detailsContent').innerHTML = html;
@@ -1572,7 +2449,7 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
             const previewContent = document.getElementById('attachmentPreviewContent');
             const fileExtension = path.split('.').pop().toLowerCase();
             
-            if (['jpg', 'jpeg', 'png', 'gif'].includes(fileExtension)) {
+            if (['jpg', 'jpeg', 'png', 'gif', 'webp'].includes(fileExtension)) {
                 previewContent.innerHTML = `<img src="${path}" alt="Attachment" class="max-w-full max-h-[60vh] mx-auto rounded-lg shadow-lg">`;
             } else if (fileExtension === 'pdf') {
                 previewContent.innerHTML = `<iframe src="${path}" class="w-full h-[60vh] rounded-lg border border-gray-200" frameborder="0"></iframe>`;
@@ -1589,6 +2466,41 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
             document.getElementById('attachmentModal').classList.remove('hidden');
         }
         
+        function viewAllAttachments(attachments, userName) {
+            document.getElementById('multiAttachmentUserName').textContent = userName;
+            
+            const content = document.getElementById('multipleAttachmentsContent');
+            let html = '<div class="modal-gallery">';
+            
+            attachments.forEach(attachment => {
+                const path = '../../uploads/excuses/' + attachment;
+                const fileExtension = attachment.split('.').pop().toLowerCase();
+                
+                if (['jpg', 'jpeg', 'png', 'gif', 'webp'].includes(fileExtension)) {
+                    html += `
+                        <div class="modal-gallery-item" onclick="viewAttachment('${path}', '${userName}')">
+                            <img src="${path}" alt="${attachment}">
+                            <div class="filename">${attachment}</div>
+                        </div>
+                    `;
+                } else {
+                    html += `
+                        <div class="modal-gallery-item" onclick="viewAttachment('${path}', '${userName}')">
+                            <div class="h-[150px] bg-gray-100 flex items-center justify-center">
+                                <i class="fas fa-file text-4xl text-gray-400"></i>
+                            </div>
+                            <div class="filename">${attachment}</div>
+                        </div>
+                    `;
+                }
+            });
+            
+            html += '</div>';
+            content.innerHTML = html;
+            
+            document.getElementById('multipleAttachmentsModal').classList.remove('hidden');
+        }
+        
         function downloadAttachment() {
             if (currentAttachmentPath) {
                 window.open(currentAttachmentPath, '_blank');
@@ -1601,9 +2513,13 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
             currentAttachmentUser = '';
         }
         
+        function closeMultipleAttachmentsModal() {
+            document.getElementById('multipleAttachmentsModal').classList.add('hidden');
+        }
+        
         // Bulk actions
         function selectAll() {
-            document.querySelectorAll('.row-checkbox').forEach(cb => cb.checked = true);
+            document.querySelectorAll('.row-checkbox:not(:disabled)').forEach(cb => cb.checked = true);
             updateSelectedCount();
         }
         
@@ -1626,48 +2542,52 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
             
             const selected = [];
             document.querySelectorAll('.row-checkbox:checked').forEach(cb => {
-                const row = cb.closest('tr');
-                selected.push({
-                    id: row.dataset.excuseId,
-                    userType: row.dataset.userType
-                });
+                selected.push(cb.value);
             });
-            
+
+            if (action === 'restore_all') {
+                if (selected.length === 0) {
+                    showToast('Please select at least one item to restore', 'warning');
+                    return;
+                }
+                showBulkRestoreAllModal(selected);
+                return;
+            }
+
             if (selected.length === 0) {
                 showToast('Please select at least one item', 'warning');
                 return;
             }
             
             if (action === 'approve') {
-                // Bulk approve logic
-                bulkUpdateStatus(selected, 'approved');
+                if (confirm(`Are you sure you want to approve ${selected.length} excuse request(s)? This will mark attendance as excused for any associated events.`)) {
+                    bulkUpdateStatus(selected, 'approved');
+                }
             } else if (action === 'deny') {
-                // Bulk deny logic
-                bulkUpdateStatus(selected, 'denied');
-            } else if (action === 'export') {
-                // Export logic
-                exportSelected(selected);
+                if (confirm(`Are you sure you want to deny ${selected.length} excuse request(s)?`)) {
+                    bulkUpdateStatus(selected, 'denied');
+                }
+            } else if (action === 'delete') {
+                const permanent = document.getElementById('permanentDelete') ? document.getElementById('permanentDelete').value === '1' : false;
+                const actionText = permanent ? 'permanently delete' : 'move to trash';
+                if (confirm(`Are you sure you want to ${actionText} ${selected.length} excuse request(s)?`)) {
+                    bulkDelete(selected, permanent);
+                }
             }
         }
         
-        function bulkUpdateStatus(selected, status) {
+        function bulkUpdateStatus(excuseIds, status) {
             // Create form and submit
             const form = document.createElement('form');
             form.method = 'POST';
             form.action = 'excuse_management.php';
             
-            selected.forEach((item, index) => {
+            excuseIds.forEach((id, index) => {
                 const idInput = document.createElement('input');
                 idInput.type = 'hidden';
                 idInput.name = `excuse_ids[${index}]`;
-                idInput.value = item.id;
+                idInput.value = id;
                 form.appendChild(idInput);
-                
-                const typeInput = document.createElement('input');
-                typeInput.type = 'hidden';
-                typeInput.name = `user_types[${index}]`;
-                typeInput.value = item.userType;
-                form.appendChild(typeInput);
             });
             
             const actionInput = document.createElement('input');
@@ -1686,9 +2606,62 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
             form.submit();
         }
         
-        function exportSelected(selected) {
-            // Implement export functionality
-            showToast('Export feature coming soon', 'info');
+        function bulkDelete(excuseIds, permanent) {
+            // Create form and submit
+            const form = document.createElement('form');
+            form.method = 'POST';
+            form.action = 'excuse_management.php';
+            
+            excuseIds.forEach((id, index) => {
+                const idInput = document.createElement('input');
+                idInput.type = 'hidden';
+                idInput.name = `excuse_ids[${index}]`;
+                idInput.value = id;
+                form.appendChild(idInput);
+            });
+            
+            const actionInput = document.createElement('input');
+            actionInput.type = 'hidden';
+            actionInput.name = 'bulk_action';
+            actionInput.value = 'delete';
+            form.appendChild(actionInput);
+            
+            if (permanent) {
+                const permanentInput = document.createElement('input');
+                permanentInput.type = 'hidden';
+                permanentInput.name = 'permanent_delete';
+                permanentInput.value = '1';
+                form.appendChild(permanentInput);
+            }
+            
+            document.body.appendChild(form);
+            form.submit();
+        }
+
+        function showBulkRestoreAllModal(excuseIds) {
+            const idsContainer = document.getElementById('bulkRestoreAllIds');
+            idsContainer.innerHTML = '';
+
+            excuseIds.forEach((id, index) => {
+                const idInput = document.createElement('input');
+                idInput.type = 'hidden';
+                idInput.name = `excuse_ids[${index}]`;
+                idInput.value = id;
+                idsContainer.appendChild(idInput);
+            });
+
+            const count = excuseIds.length;
+            const message = count === 1
+                ? 'Are you sure you want to restore 1 selected excuse request from trash?'
+                : `Are you sure you want to restore ${count} selected excuse requests from trash?`;
+            document.getElementById('bulkRestoreAllMessage').textContent = message;
+
+            document.getElementById('bulkRestoreAllModal').classList.remove('hidden');
+        }
+
+        function closeBulkRestoreAllModal() {
+            document.getElementById('bulkRestoreAllModal').classList.add('hidden');
+            document.getElementById('bulkRestoreAllIds').innerHTML = '';
         }
         
         // Initialize on page load
@@ -1711,24 +2684,27 @@ $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE comp
             
             // Check for pending items and show notification
             const pendingCount = <?php echo $total_pending; ?>;
-            if (pendingCount > 0) {
+            if (pendingCount > 0 && !<?php echo json_encode($show_archived); ?>) {
                 showToast(`You have ${pendingCount} pending excuse request${pendingCount > 1 ? 's' : ''} to review`, 'info');
             }
         });
         
         // Close modals when clicking outside
         window.onclick = function(event) {
-            const modals = ['approveModal', 'denyModal', 'detailsModal', 'attachmentModal'];
+            const modals = ['statusUpdateModal', 'deleteModal', 'restoreModal', 'bulkRestoreAllModal', 'detailsModal', 'attachmentModal', 'multipleAttachmentsModal'];
             modals.forEach(modalId => {
                 const modal = document.getElementById(modalId);
                 if (event.target == modal) {
-                    if (modalId === 'approveModal') closeApproveModal();
-                    if (modalId === 'denyModal') closeDenyModal();
+                    if (modalId === 'statusUpdateModal') closeStatusUpdateModal();
+                    if (modalId === 'deleteModal') closeDeleteModal();
+                    if (modalId === 'restoreModal') closeRestoreModal();
+                    if (modalId === 'bulkRestoreAllModal') closeBulkRestoreAllModal();
                     if (modalId === 'detailsModal') closeDetailsModal();
                     if (modalId === 'attachmentModal') closeAttachmentModal();
+                    if (modalId === 'multipleAttachmentsModal') closeMultipleAttachmentsModal();
                 }
             });
-        }
+        };
     </script>
 </body>
 </html>
