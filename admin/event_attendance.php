@@ -812,7 +812,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['manual_checkout'])) {
                     check_out_status = 'present', 
                     total_duration_minutes = ?,
                     is_early_check_out = ?,
-                    remarks = CONCAT(IFNULL(remarks, ''), '; Manually checked out by admin. Duration: {$duration} minutes')
+                    remarks = CONCAT(IFNULL(remarks, ''), '; Manually checked out by admin. Duration: {$duration} minutes'),
+                    updated_at = NOW()
                 WHERE event_id = ? AND cadet_id = ?
             ");
             $update_stmt->execute([$duration, $is_early, $event_id, $cadet_id]);
@@ -887,13 +888,28 @@ if ($filter_search !== '') {
     $params[] = $search_term;
 }
 
+// MODIFIED ORDER BY CLAUSE - This puts latest check-ins/check-outs at the top
 $order_sql = " ORDER BY
+    -- First, put those with recent check-in or check-out at the top
+    COALESCE(eas.updated_at, '1970-01-01') DESC,
+    
+    -- Then order by check-in status priority
+    CASE
+        WHEN eas.check_in_time IS NOT NULL AND eas.check_out_time IS NULL THEN 1  -- Checked in but not out
+        WHEN eas.check_in_time IS NOT NULL AND eas.check_out_time IS NOT NULL THEN 2  -- Fully checked in/out
+        WHEN eas.check_in_time IS NULL THEN 3  -- Not checked in
+        ELSE 4
+    END,
+    
+    -- Then by check-in status
     CASE
         WHEN eas.check_in_time IS NULL THEN 1
         WHEN eas.check_in_status = 'late' THEN 2
         WHEN eas.check_in_status = 'present' THEN 3
         ELSE 4
     END,
+    
+    -- Finally by platoon and name for consistent ordering
     c.platoon,
     c.company,
     c.last_name,

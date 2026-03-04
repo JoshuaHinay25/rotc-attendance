@@ -1168,7 +1168,7 @@ if ($action === 'edit' && isset($_GET['id'])) {
                             $platoon = $platoon_input !== '' ? $platoon_input : '%';
                             $company = $company_input !== '' ? $company_input : '%';
                             $status = $status_input !== '' ? $status_input : '%';
-                            $limit = 10;
+                            $limit = 50;
                             
                             $stmt = $pdo->prepare("SELECT COUNT(*) FROM cadet_accounts 
                                                   WHERE (CONCAT(first_name, ' ', last_name) LIKE ? 
