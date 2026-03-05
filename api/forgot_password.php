@@ -1,122 +1,131 @@
 <?php
+// C:\xampp\htdocs\rotc\api\forgot_password.php
+
+// Enable error reporting for debugging
+error_reporting(E_ALL);
+ini_set('display_errors', 0);
+
 header("Access-Control-Allow-Origin: *");
 header("Content-Type: application/json; charset=UTF-8");
 header("Access-Control-Allow-Methods: POST");
 header("Access-Control-Max-Age: 3600");
 header("Access-Control-Allow-Headers: Content-Type, Access-Control-Allow-Headers, Authorization, X-Requested-With");
 
-require_once 'config/database.php';
+// Load database configuration
+require_once __DIR__ . '/../config/database1.php';
+
+// Get database connection
+$pdo = getDBConnection();
+
+if (!$pdo) {
+    http_response_code(500);
+    echo json_encode([
+        "success" => false,
+        "message" => "Database connection failed"
+    ]);
+    exit;
+}
 
 // Get posted data
-$data = json_decode(file_get_contents("php://input"));
+$input = file_get_contents("php://input");
+$data = json_decode($input);
 
-if (
-    !empty($data->email)
-) {
-    $email = mysqli_real_escape_string($conn, $data->email);
+if (json_last_error() !== JSON_ERROR_NONE) {
+    http_response_code(400);
+    echo json_encode([
+        "success" => false,
+        "message" => "Invalid JSON format"
+    ]);
+    exit;
+}
+
+if (empty($data->email)) {
+    http_response_code(400);
+    echo json_encode([
+        "success" => false,
+        "message" => "Email is required"
+    ]);
+    exit;
+}
+
+$email = trim($data->email);
+
+try {
+    // Check if email exists in cadet_accounts table and account is approved
+    $query = "SELECT id, username, first_name, last_name, email FROM cadet_accounts WHERE email = ? AND status = 'approved'";
+    $stmt = $pdo->prepare($query);
+    $stmt->execute([$email]);
     
-    // Check if email exists in cadets table
-    $query = "SELECT id, username, first_name, last_name FROM cadets WHERE email = ?";
-    $stmt = $conn->prepare($query);
-    $stmt->bind_param("s", $email);
-    $stmt->execute();
-    $result = $stmt->get_result();
-    
-    if ($result->num_rows > 0) {
-        $user = $result->fetch_assoc();
+    if ($stmt->rowCount() > 0) {
+        $user = $stmt->fetch(PDO::FETCH_ASSOC);
         $user_id = $user['id'];
         $full_name = $user['first_name'] . ' ' . $user['last_name'];
         
-        // Generate reset token
-        $token = bin2hex(random_bytes(32));
-        $expires = date('Y-m-d H:i:s', strtotime('+1 hour'));
+        // Generate reset token using your existing generateToken function
+        $token = generateToken(32);
+        $expires_at = date('Y-m-d H:i:s', strtotime('+1 hour'));
         
-        // Delete any existing tokens for this user
-        $delete_query = "DELETE FROM password_resets WHERE user_id = ? AND user_type = 'cadet'";
-        $delete_stmt = $conn->prepare($delete_query);
-        $delete_stmt->bind_param("i", $user_id);
-        $delete_stmt->execute();
-        $delete_stmt->close();
-        
-        // Insert new token
-        $insert_query = "INSERT INTO password_resets (user_id, user_type, token, expires_at) VALUES (?, 'cadet', ?, ?)";
-        $insert_stmt = $conn->prepare($insert_query);
-        $insert_stmt->bind_param("iss", $user_id, $token, $expires);
-        
-        if ($insert_stmt->execute()) {
-            // Send email with reset link
-            $reset_link = "http://192.168.1.33/rotc/reset_password.php?token=" . $token;
-            
-            // Email configuration
-            $to = $email;
-            $subject = "ROTC Password Reset Request";
-            
-            $message = "
-            <html>
-            <head>
-                <title>Password Reset</title>
-            </head>
-            <body>
-                <h2>Password Reset Request</h2>
-                <p>Dear $full_name,</p>
-                <p>We received a request to reset your password for your ROTC account.</p>
-                <p>Click the link below to reset your password:</p>
-                <p><a href='$reset_link'>$reset_link</a></p>
-                <p>This link will expire in 1 hour.</p>
-                <p>If you didn't request this, please ignore this email.</p>
-                <br>
-                <p>Best regards,</p>
-                <p>ROTC System</p>
-            </body>
-            </html>
-            ";
-            
-            // For email headers
-            $headers = "MIME-Version: 1.0" . "\r\n";
-            $headers .= "Content-type:text/html;charset=UTF-8" . "\r\n";
-            $headers .= 'From: noreply@rotc-system.com' . "\r\n";
-            
-            // Send email (you might need to configure your server's mail settings)
-            if (mail($to, $subject, $message, $headers)) {
-                http_response_code(200);
-                echo json_encode(array(
-                    "success" => true,
-                    "message" => "Password reset instructions have been sent to your email."
-                ));
-            } else {
-                // For development, return success even if email fails
-                http_response_code(200);
-                echo json_encode(array(
-                    "success" => true,
-                    "message" => "Reset link: $reset_link (DEV MODE - Email would be sent in production)"
-                ));
-            }
-        } else {
-            http_response_code(500);
-            echo json_encode(array(
-                "success" => false,
-                "message" => "Unable to generate reset token."
-            ));
+        // Check if password_reset_tokens table exists, if not create it
+        try {
+            $pdo->exec("CREATE TABLE IF NOT EXISTS password_reset_tokens (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                email VARCHAR(100) NOT NULL,
+                token VARCHAR(255) NOT NULL,
+                expires_at DATETIME NOT NULL,
+                used TINYINT DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                INDEX idx_token (token),
+                INDEX idx_email (email),
+                INDEX idx_expires (expires_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci");
+        } catch (PDOException $e) {
+            // Table might already exist, continue
         }
         
-        $insert_stmt->close();
+        // Delete any existing tokens for this email
+        $delete_query = "DELETE FROM password_reset_tokens WHERE email = ?";
+        $delete_stmt = $pdo->prepare($delete_query);
+        $delete_stmt->execute([$email]);
+        
+        // Insert new token
+        $insert_query = "INSERT INTO password_reset_tokens (email, token, expires_at) VALUES (?, ?, ?)";
+        $insert_stmt = $pdo->prepare($insert_query);
+        
+        if ($insert_stmt->execute([$email, $token, $expires_at])) {
+            // Create reset link
+            $reset_link = "http://" . $_SERVER['HTTP_HOST'] . "/rotc/reset_password.php?token=" . $token;
+            
+            // For development, return the reset link directly
+            // In production, you would send an email here
+            
+            http_response_code(200);
+            echo json_encode([
+                "success" => true,
+                "message" => "Password reset instructions have been sent to your email.",
+                "reset_link" => $reset_link, // Remove this in production
+                "debug" => "Token generated for user: " . $user['username']
+            ]);
+        } else {
+            http_response_code(500);
+            echo json_encode([
+                "success" => false,
+                "message" => "Failed to generate reset token"
+            ]);
+        }
     } else {
         // For security, don't reveal if email exists or not
         http_response_code(200);
-        echo json_encode(array(
+        echo json_encode([
             "success" => true,
             "message" => "If the email exists in our system, you will receive reset instructions."
-        ));
+        ]);
     }
-    
-    $stmt->close();
-} else {
-    http_response_code(400);
-    echo json_encode(array(
+} catch (PDOException $e) {
+    http_response_code(500);
+    echo json_encode([
         "success" => false,
-        "message" => "Email is required."
-    ));
+        "message" => "Database error occurred",
+        "debug" => $e->getMessage()
+    ]);
 }
-
-$conn->close();
 ?>

@@ -1,92 +1,144 @@
 <?php
+// C:\xampp\htdocs\rotc\api\reset_password.php
+
 header("Access-Control-Allow-Origin: *");
 header("Content-Type: application/json; charset=UTF-8");
 header("Access-Control-Allow-Methods: POST");
 header("Access-Control-Max-Age: 3600");
 header("Access-Control-Allow-Headers: Content-Type, Access-Control-Allow-Headers, Authorization, X-Requested-With");
 
-require_once 'config/database.php';
+require_once __DIR__ . '/../config/database1.php';
+
+$pdo = getDBConnection();
+
+if (!$pdo) {
+    http_response_code(500);
+    echo json_encode([
+        "success" => false,
+        "message" => "Database connection failed"
+    ]);
+    exit;
+}
 
 $data = json_decode(file_get_contents("php://input"));
 
-if (
-    !empty($data->token) &&
-    !empty($data->new_password)
-) {
-    $token = mysqli_real_escape_string($conn, $data->token);
-    $new_password = password_hash($data->new_password, PASSWORD_DEFAULT);
-    
-    // Verify token
-    $query = "SELECT user_id, user_type, expires_at FROM password_resets WHERE token = ? AND used = 0";
-    $stmt = $conn->prepare($query);
-    $stmt->bind_param("s", $token);
-    $stmt->execute();
-    $result = $stmt->get_result();
-    
-    if ($result->num_rows > 0) {
-        $reset = $result->fetch_assoc();
-        $expires = strtotime($reset['expires_at']);
-        $now = time();
-        
-        if ($now <= $expires) {
-            $user_id = $reset['user_id'];
-            $user_type = $reset['user_type'];
-            
-            // Update password in appropriate table
-            if ($user_type == 'cadet') {
-                $update_query = "UPDATE cadets SET password = ? WHERE id = ?";
-            } else {
-                $update_query = "UPDATE mp_users SET password = ? WHERE id = ?";
-            }
-            
-            $update_stmt = $conn->prepare($update_query);
-            $update_stmt->bind_param("si", $new_password, $user_id);
-            
-            if ($update_stmt->execute()) {
-                // Mark token as used
-                $used_query = "UPDATE password_resets SET used = 1 WHERE token = ?";
-                $used_stmt = $conn->prepare($used_query);
-                $used_stmt->bind_param("s", $token);
-                $used_stmt->execute();
-                $used_stmt->close();
-                
-                http_response_code(200);
-                echo json_encode(array(
-                    "success" => true,
-                    "message" => "Password has been reset successfully."
-                ));
-            } else {
-                http_response_code(500);
-                echo json_encode(array(
-                    "success" => false,
-                    "message" => "Unable to update password."
-                ));
-            }
-            
-            $update_stmt->close();
-        } else {
-            http_response_code(400);
-            echo json_encode(array(
-                "success" => false,
-                "message" => "Token has expired."
-            ));
-        }
-    } else {
-        http_response_code(400);
-        echo json_encode(array(
-            "success" => false,
-            "message" => "Invalid token."
-        ));
-    }
-    
-    $stmt->close();
-} else {
+if (json_last_error() !== JSON_ERROR_NONE) {
     http_response_code(400);
-    echo json_encode(array(
+    echo json_encode([
         "success" => false,
-        "message" => "Token and new password are required."
-    ));
+        "message" => "Invalid JSON format"
+    ]);
+    exit;
 }
 
-$conn->close();
+if (empty($data->token) || empty($data->new_password)) {
+    http_response_code(400);
+    echo json_encode([
+        "success" => false,
+        "message" => "Token and new password are required"
+    ]);
+    exit;
+}
+
+$token = $data->token;
+$new_password = password_hash($data->new_password, PASSWORD_DEFAULT);
+
+try {
+    // Begin transaction
+    $pdo->beginTransaction();
+    
+    // Verify token and lock row for update
+    $query = "SELECT email, expires_at, used FROM password_reset_tokens WHERE token = ? FOR UPDATE";
+    $stmt = $pdo->prepare($query);
+    $stmt->execute([$token]);
+    
+    if ($stmt->rowCount() == 0) {
+        $pdo->rollBack();
+        http_response_code(400);
+        echo json_encode([
+            "success" => false,
+            "message" => "Invalid token"
+        ]);
+        exit;
+    }
+    
+    $reset = $stmt->fetch(PDO::FETCH_ASSOC);
+    
+    // Check if token is already used
+    if ($reset['used'] == 1) {
+        $pdo->rollBack();
+        http_response_code(400);
+        echo json_encode([
+            "success" => false,
+            "message" => "Token has already been used"
+        ]);
+        exit;
+    }
+    
+    // Check if token is expired
+    $expires = strtotime($reset['expires_at']);
+    $now = time();
+    
+    if ($now > $expires) {
+        $pdo->rollBack();
+        http_response_code(400);
+        echo json_encode([
+            "success" => false,
+            "message" => "Token has expired"
+        ]);
+        exit;
+    }
+    
+    $email = $reset['email'];
+    
+    // Update password in cadet_accounts
+    $update_query = "UPDATE cadet_accounts SET password = ? WHERE email = ?";
+    $update_stmt = $pdo->prepare($update_query);
+    $update_result = $update_stmt->execute([$new_password, $email]);
+    
+    if (!$update_result) {
+        $pdo->rollBack();
+        http_response_code(500);
+        echo json_encode([
+            "success" => false,
+            "message" => "Failed to update password"
+        ]);
+        exit;
+    }
+    
+    // Mark token as used
+    $used_query = "UPDATE password_reset_tokens SET used = 1 WHERE token = ?";
+    $used_stmt = $pdo->prepare($used_query);
+    $used_result = $used_stmt->execute([$token]);
+    
+    if (!$used_result) {
+        $pdo->rollBack();
+        http_response_code(500);
+        echo json_encode([
+            "success" => false,
+            "message" => "Failed to update token status"
+        ]);
+        exit;
+    }
+    
+    // Commit transaction
+    $pdo->commit();
+    
+    http_response_code(200);
+    echo json_encode([
+        "success" => true,
+        "message" => "Password has been reset successfully. You can now login with your new password."
+    ]);
+    
+} catch (PDOException $e) {
+    if ($pdo->inTransaction()) {
+        $pdo->rollBack();
+    }
+    http_response_code(500);
+    echo json_encode([
+        "success" => false,
+        "message" => "Database error occurred",
+        "debug" => $e->getMessage()
+    ]);
+}
 ?>

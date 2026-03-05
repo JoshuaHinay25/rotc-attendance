@@ -7,7 +7,8 @@ define('DB_USER', 'root');
 define('DB_PASSWORD', '');
 
 require_once __DIR__ . '/../includes/event_status_helper.php';
-
+// Set timezone
+date_default_timezone_set('Asia/Manila'); // Or your local timezone
 // Error reporting (disable in production)
 error_reporting(E_ALL);
 ini_set('display_errors', 1);

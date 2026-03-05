@@ -11,6 +11,8 @@ define('DB_CHARSET', 'utf8mb4');
 
 // Create global PDO connection variable
 $pdo = null;
+// Create global MySQLi connection variable (for backward compatibility)
+$conn = null;
 
 try {
     // Create PDO connection
@@ -26,8 +28,41 @@ try {
     // Create global $pdo variable
     $pdo = new PDO($dsn, DB_USER, DB_PASS, $options);
     
+    // Also create MySQLi connection for compatibility with existing code
+    $hostParts = explode(':', DB_HOST);
+    $host = $hostParts[0];
+    $port = isset($hostParts[1]) ? (int)$hostParts[1] : 3306;
+    
+    $conn = new mysqli($host, DB_USER, DB_PASS, DB_NAME, $port);
+    
+    if ($conn->connect_error) {
+        error_log("MySQLi Connection Error: " . $conn->connect_error);
+        $conn = null;
+    } else {
+        $conn->set_charset(DB_CHARSET);
+    }
+    
 } catch (PDOException $e) {
     error_log("Database Connection Error: " . $e->getMessage());
+    
+    // Try MySQLi as fallback for PDO
+    try {
+        $hostParts = explode(':', DB_HOST);
+        $host = $hostParts[0];
+        $port = isset($hostParts[1]) ? (int)$hostParts[1] : 3306;
+        
+        $conn = new mysqli($host, DB_USER, DB_PASS, DB_NAME, $port);
+        
+        if ($conn->connect_error) {
+            error_log("MySQLi Connection Error: " . $conn->connect_error);
+            $conn = null;
+        } else {
+            $conn->set_charset(DB_CHARSET);
+        }
+    } catch (Exception $ex) {
+        error_log("Fallback MySQLi Connection Error: " . $ex->getMessage());
+        $conn = null;
+    }
 }
 
 /**
@@ -60,22 +95,58 @@ function getDBConnection() {
     return $pdo;
 }
 
-// Test connection immediately to ensure $pdo is set
+/**
+ * Get MySQLi connection (for backward compatibility)
+ * @return mysqli|null
+ */
+function getMysqliConnection() {
+    global $conn;
+    
+    if (!isset($conn) || $conn === null || $conn->connect_error) {
+        try {
+            $hostParts = explode(':', DB_HOST);
+            $host = $hostParts[0];
+            $port = isset($hostParts[1]) ? (int)$hostParts[1] : 3306;
+            
+            $conn = new mysqli($host, DB_USER, DB_PASS, DB_NAME, $port);
+            
+            if ($conn->connect_error) {
+                error_log("MySQLi Connection Error in function: " . $conn->connect_error);
+                return null;
+            }
+            
+            $conn->set_charset(DB_CHARSET);
+            return $conn;
+            
+        } catch (Exception $e) {
+            error_log("MySQLi Connection Error in function: " . $e->getMessage());
+            return null;
+        }
+    }
+    
+    return $conn;
+}
+
+// Test connection immediately to ensure $pdo and $conn are set
 if (!isset($pdo) || $pdo === null) {
     $pdo = getDBConnection();
 }
 
+if (!isset($conn) || $conn === null || (isset($conn->connect_error) && $conn->connect_error)) {
+    $conn = getMysqliConnection();
+}
+
 /**
- * Alternative connection method using mysqli (fallback)
+ * Alternative connection method using mysqli (maintained for backward compatibility)
  * @return mysqli
  * @throws Exception
  */
-function getMysqliConnection() {
+function getMysqliConnectionLegacy() {
     try {
         // Parse host and port
         $hostParts = explode(':', DB_HOST);
         $host = $hostParts[0];
-        $port = isset($hostParts[1]) ? $hostParts[1] : 3307;
+        $port = isset($hostParts[1]) ? (int)$hostParts[1] : 3307;
         
         $mysqli = new mysqli($host, DB_USER, DB_PASS, DB_NAME, $port);
         
@@ -111,6 +182,10 @@ function testDBConnection() {
         // Get MySQL version
         $version = $pdo->query("SELECT VERSION() as version")->fetch();
         
+        // Test MySQLi connection
+        $mysqli = getMysqliConnection();
+        $mysqliWorking = ($mysqli !== null && !$mysqli->connect_error);
+        
         $result['success'] = true;
         $result['message'] = 'Database connection successful';
         $result['details'] = [
@@ -118,7 +193,9 @@ function testDBConnection() {
             'database' => DB_NAME,
             'mysql_version' => $version['version'],
             'pdo_drivers' => PDO::getAvailableDrivers(),
-            'connection_type' => 'PDO'
+            'pdo_connection' => 'OK',
+            'mysqli_connection' => $mysqliWorking ? 'OK' : 'Failed',
+            'connection_type' => 'PDO + MySQLi'
         ];
         
     } catch (PDOException $e) {
@@ -128,10 +205,14 @@ function testDBConnection() {
         // Try mysqli as fallback
         try {
             $mysqli = getMysqliConnection();
-            $result['success'] = true;
-            $result['message'] = 'Database connection successful (using MySQLi fallback)';
-            $result['details']['connection_type'] = 'MySQLi';
-            $mysqli->close();
+            if ($mysqli && !$mysqli->connect_error) {
+                $result['success'] = true;
+                $result['message'] = 'Database connection successful (using MySQLi only)';
+                $result['details']['connection_type'] = 'MySQLi';
+                $result['details']['mysqli_connection'] = 'OK';
+            } else {
+                $result['details']['mysqli_error'] = $mysqli ? $mysqli->connect_error : 'Connection failed';
+            }
         } catch (Exception $mysqliError) {
             $result['details']['mysqli_error'] = $mysqliError->getMessage();
         }
@@ -200,4 +281,47 @@ function checkTables($pdo) {
         ];
     }
 }
+
+/**
+ * Execute a query using MySQLi (for backward compatibility)
+ * @param string $sql
+ * @param string $types
+ * @param array $params
+ * @return mixed
+ */
+function executeQuery($sql, $types = '', $params = []) {
+    global $conn;
+    
+    $mysqli = getMysqliConnection();
+    if (!$mysqli) {
+        error_log("No database connection available");
+        return false;
+    }
+    
+    $stmt = $mysqli->prepare($sql);
+    if (!$stmt) {
+        error_log("Prepare failed: " . $mysqli->error);
+        return false;
+    }
+    
+    if (!empty($types) && !empty($params)) {
+        $stmt->bind_param($types, ...$params);
+    }
+    
+    if (!$stmt->execute()) {
+        error_log("Execute failed: " . $stmt->error);
+        return false;
+    }
+    
+    return $stmt;
+}
+
+// Initialize connection status for debugging (optional)
+$db_status = [
+    'pdo' => ($pdo !== null) ? 'Connected' : 'Failed',
+    'mysqli' => ($conn !== null && !$conn->connect_error) ? 'Connected' : 'Failed'
+];
+
+// Log connection status (optional, comment out in production)
+// error_log("Database Connection Status: PDO: {$db_status['pdo']}, MySQLi: {$db_status['mysqli']}");
 ?>

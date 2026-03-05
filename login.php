@@ -460,7 +460,7 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-indigo-9
                                 </label>
                             </div>
                             <div class="text-sm">
-                                <a href="#" class="font-medium text-blue-400 hover:text-blue-300 transition-colors hover:underline">
+                                <a href="forgot_password.php" class="font-medium text-blue-400 hover:text-blue-300 transition-colors hover:underline">
                                     Forgot password?
                                 </a>
                             </div>
