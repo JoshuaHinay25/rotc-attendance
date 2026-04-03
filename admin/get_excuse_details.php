@@ -26,7 +26,7 @@ try {
         $stmt = $pdo->prepare("
             SELECT 
                 ce.*, 
-                ca.first_name, ca.last_name, ca.middle_name, ca.username,
+                ca.first_name, ca.last_name, ca.middle_name, ca.email,
                 ca.platoon, ca.company, ca.course,
                 e.event_name, e.event_date,
                 a.username as reviewer_name
@@ -41,7 +41,7 @@ try {
         $stmt = $pdo->prepare("
             SELECT 
                 ce.*, 
-                ca.first_name, ca.last_name, ca.middle_name, ca.username,
+                ca.first_name, ca.last_name, ca.middle_name, ca.email,
                 ca.platoon, ca.company, ca.course,
                 e.event_name, e.event_date
             FROM cadet_excuses ce
@@ -84,8 +84,8 @@ try {
                     <p class="font-medium"><?php echo htmlspecialchars($excuse['first_name'] . ' ' . $excuse['last_name'] . (isset($excuse['middle_name']) && $excuse['middle_name'] ? ' ' . $excuse['middle_name'] : '')); ?></p>
                 </div>
                 <div>
-                    <p class="text-xs text-gray-500">Username</p>
-                    <p class="font-medium">@<?php echo htmlspecialchars($excuse['username']); ?></p>
+                    <p class="text-xs text-gray-500">Email Address</p>
+                    <p class="font-medium"><?php echo htmlspecialchars($excuse['email']); ?></p>
                 </div>
                 <div>
                     <p class="text-xs text-gray-500">Company</p>

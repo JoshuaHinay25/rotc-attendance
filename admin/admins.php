@@ -23,6 +23,37 @@ unset($_SESSION['message'], $_SESSION['error']);
 // Get search and filter parameters
 $search = isset($_GET['search']) ? trim($_GET['search']) : '';
 $account_status_filter = isset($_GET['account_status']) ? $_GET['account_status'] : '';
+$current_page = isset($_GET['page']) ? max(1, intval($_GET['page'])) : 1;
+$list_url_params = [];
+
+if ($search !== '') {
+    $list_url_params['search'] = $search;
+}
+
+if ($account_status_filter !== '') {
+    $list_url_params['account_status'] = $account_status_filter;
+}
+
+if ($current_page > 1) {
+    $list_url_params['page'] = $current_page;
+}
+
+function buildAdminManagementUrl(array $params = []): string {
+    return 'admins.php' . (empty($params) ? '' : '?' . http_build_query($params));
+}
+
+function deleteAdminProfilePictureFile(?string $relative_path): void {
+    if (empty($relative_path) || strpos($relative_path, 'uploads/profile_images/') !== 0) {
+        return;
+    }
+
+    $full_path = __DIR__ . '/../' . $relative_path;
+    if (is_file($full_path)) {
+        unlink($full_path);
+    }
+}
+
+$return_to_list_url = buildAdminManagementUrl($list_url_params);
 
 // Function to log status changes
 function logStatusChange($admin_id, $new_status, $reason, $changed_by) {
@@ -50,55 +81,152 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $confirm_password = $_POST['confirm_password'];
         $full_name = sanitize_input($_POST['full_name']);
         $account_status = 'pending'; // Default status for new admins
+        $profile_picture = null;
         
         // Validate passwords match
         if ($password !== $confirm_password) {
             $error = "Passwords do not match.";
         } else {
-            // Check if username or email exists
-            $stmt = $pdo->prepare("SELECT id FROM admins WHERE username = ? OR email = ?");
-            $stmt->execute([$username, $email]);
-            if ($stmt->fetch()) {
-                $error = "Username or email already exists.";
-            } else {
-                // Hash password
-                $hashed_password = password_hash($password, PASSWORD_DEFAULT);
+            // Handle profile picture upload
+            if (isset($_FILES['profile_picture']) && $_FILES['profile_picture']['error'] === UPLOAD_ERR_OK) {
+                $allowed_types = ['image/jpeg', 'image/jpg', 'image/png', 'image/gif'];
+                $max_size = 10 * 1024 * 1024; // 10MB
                 
-                // Insert admin - only 'admin' role now
-                $stmt = $pdo->prepare("INSERT INTO admins 
-                    (username, email, password, full_name, role, account_status) 
-                    VALUES (?, ?, ?, ?, 'admin', ?)");
-                
-                if ($stmt->execute([$username, $email, $hashed_password, $full_name, $account_status])) {
-                    $_SESSION['message'] = "Admin account added successfully with 'pending' status!";
-                    header('Location: admins.php');
-                    exit();
+                if (!in_array($_FILES['profile_picture']['type'], $allowed_types)) {
+                    $error = "Invalid file type. Only JPG, PNG, and GIF are allowed.";
+                } elseif ($_FILES['profile_picture']['size'] > $max_size) {
+                    $error = "File size too large. Maximum 10MB allowed.";
                 } else {
-                    $error = "Failed to add admin account. Please try again.";
+                    $upload_dir = '../uploads/profile_images/';
+                    if (!file_exists($upload_dir)) {
+                        mkdir($upload_dir, 0755, true);
+                    }
+                    
+                    $file_extension = pathinfo($_FILES['profile_picture']['name'], PATHINFO_EXTENSION);
+                    $new_filename = 'admin_' . uniqid() . '_' . time() . '.' . $file_extension;
+                    $upload_path = $upload_dir . $new_filename;
+                    
+                    if (move_uploaded_file($_FILES['profile_picture']['tmp_name'], $upload_path)) {
+                        $profile_picture = 'uploads/profile_images/' . $new_filename;
+                    } else {
+                        $error = "Failed to upload profile picture.";
+                    }
+                }
+            }
+            
+            if (!isset($error)) {
+                // Check if username or email exists
+                $stmt = $pdo->prepare("SELECT id FROM admins WHERE username = ? OR email = ?");
+                $stmt->execute([$username, $email]);
+                if ($stmt->fetch()) {
+                    $error = "Username or email already exists.";
+                } else {
+                    // Hash password
+                    $hashed_password = password_hash($password, PASSWORD_DEFAULT);
+                    
+                    // Insert admin - only 'admin' role now
+                    $stmt = $pdo->prepare("INSERT INTO admins 
+                        (username, email, password, full_name, role, account_status, profile_picture) 
+                        VALUES (?, ?, ?, ?, 'admin', ?, ?)");
+                    
+                    if ($stmt->execute([$username, $email, $hashed_password, $full_name, $account_status, $profile_picture])) {
+                        $_SESSION['message'] = "Admin account added successfully with 'pending' status!";
+                        header('Location: admins.php');
+                        exit();
+                    } else {
+                        $error = "Failed to add admin account. Please try again.";
+                    }
                 }
             }
         }
     } elseif (isset($_POST['edit_admin'])) {
         // Edit admin
         $id = $_POST['id'];
+        $username = sanitize_input($_POST['username']);
+        $email = sanitize_input($_POST['email']);
         $full_name = sanitize_input($_POST['full_name']);
         $account_status = sanitize_input($_POST['account_status']);
         
-        // Cannot edit your own account status
-        if ($id == $_SESSION['admin_id']) {
-            $error = "You cannot edit your own account status.";
-        } else {
-            $stmt = $pdo->prepare("UPDATE admins SET 
-                full_name = ?, account_status = ?, updated_at = NOW() 
-                WHERE id = ?");
+        // Handle profile picture upload
+        $profile_picture_update = '';
+        $profile_picture_param = [];
+        $old_profile_picture = null;
+        $new_profile_picture = null;
+        
+        if (isset($_FILES['profile_picture']) && $_FILES['profile_picture']['error'] === UPLOAD_ERR_OK) {
+            $allowed_types = ['image/jpeg', 'image/jpg', 'image/png', 'image/gif'];
+            $max_size = 10 * 1024 * 1024; // 10MB
             
-            if ($stmt->execute([$full_name, $account_status, $id])) {
-                $_SESSION['message'] = "Admin account updated successfully!";
-                header('Location: admins.php');
-                exit();
+            if (!in_array($_FILES['profile_picture']['type'], $allowed_types)) {
+                $_SESSION['error'] = "Invalid file type. Only JPG, PNG, and GIF are allowed.";
+            } elseif ($_FILES['profile_picture']['size'] > $max_size) {
+                $_SESSION['error'] = "File size too large. Maximum 10MB allowed.";
             } else {
-                $error = "Failed to update admin account. Please try again.";
+                $stmt = $pdo->prepare("SELECT profile_picture FROM admins WHERE id = ?");
+                $stmt->execute([$id]);
+                $old_profile_picture = $stmt->fetchColumn();
+                
+                $upload_dir = '../uploads/profile_images/';
+                if (!file_exists($upload_dir)) {
+                    mkdir($upload_dir, 0755, true);
+                }
+                
+                $file_extension = pathinfo($_FILES['profile_picture']['name'], PATHINFO_EXTENSION);
+                $new_filename = 'admin_' . uniqid() . '_' . time() . '.' . $file_extension;
+                $upload_path = $upload_dir . $new_filename;
+                
+                if (move_uploaded_file($_FILES['profile_picture']['tmp_name'], $upload_path)) {
+                    $new_profile_picture = 'uploads/profile_images/' . $new_filename;
+                    $profile_picture_update = ', profile_picture = ?';
+                    $profile_picture_param = [$new_profile_picture];
+                } else {
+                    $_SESSION['error'] = "Failed to upload profile picture.";
+                }
             }
+        }
+        
+        if (!isset($_SESSION['error'])) {
+            // Check if username or email exists for other admins
+            $stmt = $pdo->prepare("SELECT id FROM admins WHERE (username = ? OR email = ?) AND id != ?");
+            $stmt->execute([$username, $email, $id]);
+            if ($stmt->fetch()) {
+                $_SESSION['error'] = "Username or email already exists for another administrator.";
+            } else {
+                // If editing own account, keep current status
+                if ($id == $_SESSION['admin_id']) {
+                    $stmt = $pdo->prepare("SELECT account_status FROM admins WHERE id = ?");
+                    $stmt->execute([$id]);
+                    $account_status = $stmt->fetchColumn();
+                }
+                
+                $sql = "UPDATE admins SET 
+                    username = ?, email = ?, full_name = ?, account_status = ?" . $profile_picture_update . ", updated_at = NOW() 
+                    WHERE id = ?";
+                
+                $params = array_merge([$username, $email, $full_name, $account_status], $profile_picture_param, [$id]);
+                $stmt = $pdo->prepare($sql);
+                
+                if ($stmt->execute($params)) {
+                    if ($new_profile_picture && $old_profile_picture && $old_profile_picture !== $new_profile_picture) {
+                        deleteAdminProfilePictureFile($old_profile_picture);
+                    }
+
+                    $_SESSION['message'] = "Admin account updated successfully!";
+                    header('Location: admins.php');
+                    exit();
+                } else {
+                    $_SESSION['error'] = "Failed to update admin account. Please try again.";
+                }
+            }
+        }
+        
+        if (isset($_SESSION['error'])) {
+            if ($new_profile_picture) {
+                deleteAdminProfilePictureFile($new_profile_picture);
+            }
+
+            header('Location: admins.php?action=edit&id=' . $id);
+            exit();
         }
     } elseif (isset($_POST['update_status'])) {
         // Bulk update status
@@ -305,9 +433,35 @@ if ($action === 'edit' && isset($_GET['id'])) {
             box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
         }
         
+        .admin-btn-primary {
+            background: #1d5acc;
+            color: #ffffff;
+            padding: 10px 16px;
+            border-radius: 10px;
+            border: 1px solid #1d5acc;
+            font-weight: 600;
+            transition: all 0.2s ease;
+            box-shadow: 0 4px 12px rgba(29, 90, 204, 0.25);
+        }
+        
+        .admin-btn-primary:hover {
+            transform: translateY(-1px);
+            box-shadow: 0 6px 16px rgba(29, 90, 204, 0.3);
+            color: #ffffff;
+        }
+        
         .table-row-hover:hover {
             background: linear-gradient(90deg, rgba(237, 242, 247, 0.6) 0%, rgba(247, 250, 252, 0.3) 100%);
             border-left: 4px solid var(--accent-orange);
+        }
+        
+        .clickable-admin-row {
+            cursor: pointer;
+        }
+
+        .clickable-admin-row:focus-visible {
+            outline: 2px solid #1d5acc;
+            outline-offset: -2px;
         }
         
         /* Modern toast */
@@ -428,6 +582,26 @@ if ($action === 'edit' && isset($_GET['id'])) {
             background: linear-gradient(135deg, var(--primary-military) 0%, var(--accent-orange) 100%);
             color: white;
             box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+        }
+        
+        .profile-picture-upload {
+            position: relative;
+            display: inline-block;
+        }
+        
+        .profile-picture-preview {
+            width: 120px;
+            height: 120px;
+            border-radius: 50%;
+            object-fit: cover;
+            border: 4px solid #e2e8f0;
+            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+            transition: all 0.3s ease;
+        }
+        
+        .profile-picture-preview:hover {
+            border-color: var(--accent-orange);
+            transform: scale(1.05);
         }
         
         .pagination-btn {
@@ -582,6 +756,60 @@ if ($action === 'edit' && isset($_GET['id'])) {
         .search-container {
             position: relative;
         }
+
+        .admin-filter-toolbar {
+            display: grid;
+            grid-template-columns: minmax(0, 1.8fr) minmax(220px, 1fr) minmax(200px, 0.9fr);
+            gap: 1rem;
+            align-items: end;
+        }
+
+        .admin-filter-field {
+            display: flex;
+            flex-direction: column;
+            gap: 0.65rem;
+            min-width: 0;
+        }
+
+        .admin-filter-label {
+            font-size: 0.78rem;
+            font-weight: 700;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            color: #64748b;
+        }
+
+        .admin-filter-field .search-input,
+        .admin-filter-field .select-field,
+        .admin-filter-reset {
+            min-height: 3.25rem;
+        }
+
+        .admin-filter-actions {
+            justify-content: flex-end;
+        }
+
+        .admin-filter-reset {
+            width: 100%;
+            justify-content: center;
+            gap: 0.5rem;
+        }
+
+        @media (max-width: 1024px) {
+            .admin-filter-toolbar {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+
+            .admin-filter-actions {
+                grid-column: 1 / -1;
+            }
+        }
+
+        @media (max-width: 640px) {
+            .admin-filter-toolbar {
+                grid-template-columns: 1fr;
+            }
+        }
         
         /* Password requirements styling */
         .password-requirements {
@@ -656,7 +884,7 @@ if ($action === 'edit' && isset($_GET['id'])) {
     <!-- Toast Notification Container -->
     <div id="toastContainer"></div>
     
-    <div class="main-content ml-64 min-h-screen">
+    <div class="main-content ml-72 min-h-screen">
         <!-- Header -->
         <header class="glass-card border-b border-gray-200 px-8 py-6 mb-6">
             <div class="flex items-center justify-between">
@@ -671,12 +899,12 @@ if ($action === 'edit' && isset($_GET['id'])) {
                 </div>
                 <div>
                     <?php if ($action === 'list'): ?>
-                        <a href="?action=add" class="military-btn flex items-center gap-2">
+                        <a href="?action=add" class="admin-btn-primary flex items-center gap-2">
                             <i class="fas fa-user-plus"></i>
                             <span>Add New Admin</span>
                         </a>
                     <?php else: ?>
-                        <a href="admins.php" class="military-btn flex items-center gap-2 bg-gray-700 hover:bg-gray-800">
+                        <a href="<?php echo htmlspecialchars($return_to_list_url); ?>" class="admin-btn-primary flex items-center gap-2">
                             <i class="fas fa-arrow-left"></i>
                             <span>Return to List</span>
                         </a>
@@ -869,7 +1097,7 @@ if ($action === 'edit' && isset($_GET['id'])) {
                         </p>
                     </div>
                     <div class="p-6">
-                        <form method="POST" action="" class="space-y-8">
+                        <form method="POST" action="" enctype="multipart/form-data" class="space-y-8">
                             <?php if ($action === 'edit'): ?>
                                 <input type="hidden" name="id" value="<?php echo $admin_data['id']; ?>">
                                 <input type="hidden" name="edit_admin" value="1">
@@ -891,8 +1119,7 @@ if ($action === 'edit' && isset($_GET['id'])) {
                                         <div class="relative">
                                             <input type="text" name="username" required 
                                                    value="<?php echo $action === 'edit' ? htmlspecialchars($admin_data['username']) : ''; ?>"
-                                                   class="input-field w-full pl-10"
-                                                   <?php echo $action === 'edit' ? 'readonly' : ''; ?>>
+                                                   class="input-field w-full pl-10">
                                             <div class="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400">
                                                 <i class="fas fa-at"></i>
                                             </div>
@@ -906,8 +1133,7 @@ if ($action === 'edit' && isset($_GET['id'])) {
                                         <div class="relative">
                                             <input type="email" name="email" required
                                                    value="<?php echo $action === 'edit' ? htmlspecialchars($admin_data['email']) : ''; ?>"
-                                                   class="input-field w-full pl-10"
-                                                   <?php echo $action === 'edit' ? 'readonly' : ''; ?>>
+                                                   class="input-field w-full pl-10">
                                             <div class="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400">
                                                 <i class="fas fa-envelope"></i>
                                             </div>
@@ -961,16 +1187,50 @@ if ($action === 'edit' && isset($_GET['id'])) {
                                                class="input-field w-full">
                                     </div>
                                     
+                                    <div>
+                                        <label class="block text-sm font-medium text-gray-700 mb-2">
+                                            Profile Picture
+                                        </label>
+                                        <input type="file" name="profile_picture" accept="image/*" 
+                                               class="input-field w-full" id="profilePictureInput"
+                                               onchange="previewProfilePicture(event)">
+                                        <p class="text-xs text-gray-500 mt-2">JPG, PNG, or GIF (Max 10MB)</p>
+                                        
+                                        <?php if ($action === 'edit' && !empty($admin_data['profile_picture'])): ?>
+                                            <div class="mt-3">
+                                                <p class="text-xs text-gray-600 mb-2">Current Picture:</p>
+                                                <img src="../<?php echo htmlspecialchars($admin_data['profile_picture']); ?>" 
+                                                     alt="Current profile" 
+                                                     class="w-20 h-20 rounded-full object-cover border-2 border-gray-200"
+                                                     id="currentProfilePicture">
+                                            </div>
+                                        <?php endif; ?>
+                                        
+                                        <div id="profilePicturePreview" class="mt-3 hidden">
+                                            <p class="text-xs text-gray-600 mb-2">New Picture Preview:</p>
+                                            <img src="" alt="Preview" 
+                                                 class="w-20 h-20 rounded-full object-cover border-2 border-blue-500"
+                                                 id="previewImage">
+                                        </div>
+                                    </div>
+                                    
                                     <?php if ($action === 'edit'): ?>
                                         <div>
                                             <label class="block text-sm font-medium text-gray-700 mb-2">
                                                 Account Status <span class="text-red-500">*</span>
                                             </label>
-                                            <select name="account_status" required class="select-field w-full">
-                                                <option value="pending" <?php echo isset($admin_data['account_status']) && $admin_data['account_status'] == 'pending' ? 'selected' : ''; ?>>Pending</option>
-                                                <option value="approved" <?php echo isset($admin_data['account_status']) && $admin_data['account_status'] == 'approved' ? 'selected' : ''; ?>>Approved</option>
-                                                <option value="denied" <?php echo isset($admin_data['account_status']) && $admin_data['account_status'] == 'denied' ? 'selected' : ''; ?>>Denied</option>
-                                            </select>
+                                            <?php if ($admin_data['id'] == $_SESSION['admin_id']): ?>
+                                                <div class="input-field bg-gray-50 text-gray-500">
+                                                    <?php echo ucfirst($admin_data['account_status']); ?> (Cannot change your own status)
+                                                </div>
+                                                <input type="hidden" name="account_status" value="<?php echo htmlspecialchars($admin_data['account_status']); ?>">
+                                            <?php else: ?>
+                                                <select name="account_status" required class="select-field w-full">
+                                                    <option value="pending" <?php echo isset($admin_data['account_status']) && $admin_data['account_status'] == 'pending' ? 'selected' : ''; ?>>Pending</option>
+                                                    <option value="approved" <?php echo isset($admin_data['account_status']) && $admin_data['account_status'] == 'approved' ? 'selected' : ''; ?>>Approved</option>
+                                                    <option value="denied" <?php echo isset($admin_data['account_status']) && $admin_data['account_status'] == 'denied' ? 'selected' : ''; ?>>Denied</option>
+                                                </select>
+                                            <?php endif; ?>
                                         </div>
                                     <?php else: ?>
                                         <div>
@@ -1008,10 +1268,10 @@ if ($action === 'edit' && isset($_GET['id'])) {
                             
                             <!-- Form Actions -->
                             <div class="flex justify-end space-x-4 pt-6 border-t border-gray-200">
-                                <a href="admins.php" class="px-6 py-3 border-2 border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 transition-colors font-medium">
+                                <a href="<?php echo htmlspecialchars($return_to_list_url); ?>" class="px-6 py-3 border-2 border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 transition-colors font-medium">
                                     Cancel
                                 </a>
-                                <button type="submit" class="military-btn px-6 py-3 flex items-center gap-2">
+                                <button type="submit" class="admin-btn-primary px-6 py-3 flex items-center gap-2">
                                     <i class="fas fa-<?php echo $action === 'add' ? 'save' : 'sync-alt'; ?>"></i>
                                     <?php echo $action === 'add' ? 'Add Admin' : 'Update Account'; ?>
                                 </button>
@@ -1024,8 +1284,8 @@ if ($action === 'edit' && isset($_GET['id'])) {
             <?php else: ?>
                 <!-- Search and Filter -->
                 <div class="glass-card rounded-xl p-6 mb-6">
-                    <div class="flex items-center justify-between mb-6">
-                        <h3 class="text-lg font-semibold text-gray-900">Administrator Accounts</h3>
+                    <div class="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between mb-6">
+                
                         <div class="flex items-center gap-3">
                             <div class="text-sm text-gray-600">
                                 <i class="fas fa-filter mr-1"></i>
@@ -1034,19 +1294,23 @@ if ($action === 'edit' && isset($_GET['id'])) {
                         </div>
                     </div>
                     
-                    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-                        <div class="search-container">
-                            <input type="text" name="search" placeholder="Search administrators..." 
-                                   value="<?php echo htmlspecialchars($search); ?>"
-                                   id="searchInput"
-                                   class="search-input w-full" 
-                                   oninput="performSearch()">
-                            <div id="searchLoading" class="loading-indicator">
-                                <div class="w-5 h-5 border-2 border-gray-300 border-t-blue-600 rounded-full animate-spin"></div>
+                    <div class="admin-filter-toolbar">
+                        <div class="admin-filter-field">
+                            <label for="searchInput" class="admin-filter-label">Search Administrator</label>
+                            <div class="search-container">
+                                <input type="text" name="search" placeholder="Search administrators..." 
+                                       value="<?php echo htmlspecialchars($search); ?>"
+                                       id="searchInput"
+                                       class="search-input w-full" 
+                                       oninput="performSearch()">
+                                <div id="searchLoading" class="loading-indicator">
+                                    <div class="w-5 h-5 border-2 border-gray-300 border-t-blue-600 rounded-full animate-spin"></div>
+                                </div>
                             </div>
                         </div>
                         
-                        <div>
+                        <div class="admin-filter-field">
+                            <label for="statusFilter" class="admin-filter-label">Account Status</label>
                             <select name="account_status" id="statusFilter" class="select-field w-full" onchange="performSearch()">
                                 <option value="">All Status</option>
                                 <option value="pending" <?php echo ($account_status_filter == 'pending') ? 'selected' : ''; ?>>Pending</option>
@@ -1055,8 +1319,9 @@ if ($action === 'edit' && isset($_GET['id'])) {
                             </select>
                         </div>
                         
-                        <div class="flex space-x-2">
-                            <button onclick="clearFilters()" class="px-4 py-3 border-2 border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 transition-colors font-medium flex items-center gap-2 flex-1 justify-center">
+                        <div class="admin-filter-field admin-filter-actions">
+                            <label class="admin-filter-label">Actions</label>
+                            <button type="button" onclick="clearFilters()" class="admin-filter-reset px-4 py-3 border-2 border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 transition-colors font-medium flex items-center">
                                 <i class="fas fa-redo"></i>
                                 <span>Clear Filters</span>
                             </button>
@@ -1147,12 +1412,34 @@ if ($action === 'edit' && isset($_GET['id'])) {
                                     </tr>
                                 <?php else: ?>
                                     <?php foreach ($admins as $admin): ?>
-                                        <tr class="table-row-hover animate-fade-in">
+                                        <?php
+                                        $edit_admin_url = buildAdminManagementUrl(array_merge(
+                                            $list_url_params,
+                                            [
+                                                'action' => 'edit',
+                                                'id' => (int)$admin['id']
+                                            ]
+                                        ));
+                                        ?>
+                                        <tr class="table-row-hover animate-fade-in clickable-admin-row"
+                                            data-admin-id="<?php echo $admin['id']; ?>"
+                                            data-admin-name="<?php echo htmlspecialchars($admin['full_name']); ?>"
+                                            data-account-status="<?php echo htmlspecialchars(isset($admin['account_status']) ? $admin['account_status'] : 'pending'); ?>"
+                                            data-edit-url="<?php echo htmlspecialchars($edit_admin_url); ?>"
+                                            tabindex="0"
+                                            role="link"
+                                            aria-label="Edit administrator <?php echo htmlspecialchars($admin['full_name']); ?>">
                                             <td class="px-6 py-4">
                                                 <div class="flex items-center">
-                                                    <div class="avatar-initial">
-                                                        <?php echo strtoupper(substr($admin['full_name'], 0, 1)); ?>
-                                                    </div>
+                                                    <?php if (!empty($admin['profile_picture']) && file_exists('../' . $admin['profile_picture'])): ?>
+                                                        <img src="../<?php echo htmlspecialchars($admin['profile_picture']); ?>" 
+                                                             alt="<?php echo htmlspecialchars($admin['full_name']); ?>" 
+                                                             class="w-10 h-10 rounded-full object-cover border-2 border-gray-200">
+                                                    <?php else: ?>
+                                                        <div class="avatar-initial">
+                                                            <?php echo strtoupper(substr($admin['full_name'], 0, 1)); ?>
+                                                        </div>
+                                                    <?php endif; ?>
                                                     <div class="ml-4">
                                                         <div class="text-sm font-semibold text-gray-900 flex items-center gap-2">
                                                             <?php echo htmlspecialchars($admin['full_name']); ?>
@@ -1242,19 +1529,11 @@ if ($action === 'edit' && isset($_GET['id'])) {
                                             </td>
                                             <td class="px-6 py-4">
                                                 <div class="flex items-center gap-2">
-                                                    <a href="?action=edit&id=<?php echo $admin['id']; ?>" 
-                                                       class="action-btn edit" title="Edit Administrator">
-                                                        <i class="fas fa-edit"></i>
-                                                    </a>
                                                     <button onclick="showResetPasswordModal(<?php echo $admin['id']; ?>, '<?php echo htmlspecialchars($admin['username']); ?>', 'admin')"
                                                             class="action-btn reset" title="Reset Password">
                                                         <i class="fas fa-key"></i>
                                                     </button>
                                                     <?php if ($admin['id'] != $_SESSION['admin_id']): ?>
-                                                        <button onclick="showUpdateStatusModal(<?php echo $admin['id']; ?>, '<?php echo htmlspecialchars($admin['full_name']); ?>', '<?php echo $account_status; ?>')"
-                                                                class="action-btn status" title="Update Status">
-                                                            <i class="fas fa-toggle-on"></i>
-                                                        </button>
                                                         <button onclick="confirmDelete(<?php echo $admin['id']; ?>, '<?php echo htmlspecialchars($admin['full_name']); ?>', 'admin')"
                                                                 class="action-btn delete" title="Archive Administrator">
                                                             <i class="fas fa-archive"></i>
@@ -1322,190 +1601,330 @@ if ($action === 'edit' && isset($_GET['id'])) {
         </main>
     </div>
     
-    <!-- Delete Confirmation Modal -->
-    <div id="deleteModal" class="fixed inset-0 modal-overlay overflow-y-auto h-full w-full hidden z-50">
-        <div class="relative top-20 mx-auto p-5 w-96 modal-content">
-            <div class="bg-white rounded-xl shadow-xl overflow-hidden">
-                <div class="p-6">
-                    <div class="text-center">
-                        <div class="mx-auto flex items-center justify-center h-16 w-16 rounded-full bg-red-100 mb-4">
-                            <i class="fas fa-exclamation-triangle text-red-600 text-2xl"></i>
+ <!-- Delete Confirmation Modal -->
+<div id="deleteModal" class="fixed inset-0 modal-overlay overflow-y-auto h-full w-full hidden z-50">
+    <div class="relative top-16 mx-auto p-5 w-full max-w-2xl modal-content">
+        <div class="bg-white rounded-xl shadow-2xl overflow-hidden border border-gray-200">
+            <div class="bg-gradient-to-r from-red-600 to-red-700 px-8 py-6">
+                <div class="flex items-center justify-between">
+                    <div class="flex items-center gap-4">
+                        <div class="flex items-center justify-center h-14 w-14 rounded-full bg-white/10 backdrop-blur-sm">
+                            <i class="fas fa-archive text-white text-2xl"></i>
                         </div>
-                        <h3 class="text-lg font-semibold text-gray-900 mb-2">Archive Administrator</h3>
-                        <p class="text-sm text-gray-600 mb-6" id="deleteMessage">
-                            Are you sure you want to archive this administrator? This action can be reversed from archives.
+                        <div>
+                            <h3 class="text-xl font-bold text-white">Archive Administrator</h3>
+                            <p class="text-red-100 text-sm mt-1">Move administrator to archive storage</p>
+                        </div>
+                    </div>
+                    <button onclick="closeDeleteModal()" class="text-white/80 hover:text-white transition-colors">
+                        <i class="fas fa-times text-xl"></i>
+                    </button>
+                </div>
+            </div>
+            
+            <div class="p-8">
+                <div class="text-center mb-6">
+                    <div class="mx-auto flex items-center justify-center h-20 w-20 rounded-full bg-red-50 mb-4 border-4 border-red-100">
+                        <i class="fas fa-exclamation-triangle text-red-600 text-3xl"></i>
+                    </div>
+                    <h4 class="text-lg font-semibold text-gray-900 mb-3" id="deleteMessage">
+                        Are you sure you want to archive this administrator?
+                    </h4>
+                    <p class="text-gray-600 text-sm max-w-md mx-auto">
+                        This action will move the administrator record to the archives. The administrator will no longer appear in the active list but can be restored later if needed.
+                    </p>
+                </div>
+                
+                <form id="deleteForm" method="POST" class="space-y-6">
+                    <input type="hidden" name="id" id="deleteId">
+                    <input type="hidden" name="delete_admin" value="1">
+                    
+                    <div class="space-y-2">
+                        <label class="block text-sm font-semibold text-gray-700 mb-2">
+                            <i class="fas fa-pen text-red-600 mr-2"></i>
+                            Reason for Archiving <span class="text-gray-400 font-normal">(Optional)</span>
+                        </label>
+                        <textarea id="deleteReason" 
+                                  name="delete_reason"
+                                  class="w-full px-5 py-4 text-base border-2 border-gray-200 rounded-xl focus:border-red-500 focus:ring-2 focus:ring-red-200 transition-all duration-200"
+                                  rows="4"
+                                  placeholder="Provide a reason for archiving this administrator..."></textarea>
+                        <p class="text-xs text-gray-500 mt-2 flex items-center gap-1">
+                            <i class="fas fa-info-circle"></i>
+                            This information will be stored with the archived record for future reference
                         </p>
                     </div>
-                    <form id="deleteForm" method="POST" class="space-y-4">
-                        <input type="hidden" name="id" id="deleteId">
-                        <input type="hidden" name="delete_admin" value="1">
-                        <div>
-                            <label class="block text-sm font-medium text-gray-700 mb-2">
-                                Reason for Archiving (Optional)
-                            </label>
-                            <textarea id="deleteReason" name="delete_reason"
-                                      class="input-field w-full text-sm"
-                                      rows="3"
-                                      placeholder="Provide a reason for archiving this administrator..."></textarea>
+                    
+                    <!-- Information Notice -->
+                    <div class="mt-6 p-5 bg-amber-50 rounded-xl border border-amber-200">
+                        <div class="flex items-start gap-3">
+                            <i class="fas fa-clock text-amber-600 text-lg mt-0.5"></i>
+                            <div class="text-sm text-amber-800">
+                                <p class="font-semibold mb-2 flex items-center gap-2">
+                                    <i class="fas fa-archive"></i>
+                                    What happens when you archive an administrator?
+                                </p>
+                                <ul class="space-y-2 list-disc list-inside text-amber-700">
+                                    <li>The administrator will be moved to the archive section</li>
+                                    <li>They will no longer appear in the active administrators list</li>
+                                    <li>All associated records and logs are preserved</li>
+                                    <li>You can restore or permanently delete archived administrators later</li>
+                                </ul>
+                            </div>
                         </div>
-                        <div class="flex gap-3 pt-4">
-                            <button type="button" onclick="closeDeleteModal()" 
-                                    class="flex-1 px-4 py-3 border-2 border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 transition-colors font-medium">
-                                Cancel
-                            </button>
-                            <button type="submit" 
-                                    class="flex-1 px-4 py-3 bg-gradient-to-r from-red-600 to-red-700 text-white rounded-lg hover:from-red-700 hover:to-red-800 transition-colors font-medium">
-                                Archive Administrator
-                            </button>
-                        </div>
-                    </form>
-                </div>
+                    </div>
+                    
+                    <!-- Action Buttons -->
+                    <div class="flex gap-4 pt-6 border-t border-gray-200">
+                        <button type="button" 
+                                onclick="closeDeleteModal()" 
+                                class="flex-1 px-6 py-4 border-2 border-gray-300 text-gray-700 rounded-xl hover:bg-gray-50 transition-colors font-semibold text-base flex items-center justify-center gap-2">
+                            <i class="fas fa-times"></i>
+                            Cancel
+                        </button>
+                        <button type="submit" 
+                                class="flex-1 px-6 py-4 bg-gradient-to-r from-red-600 to-red-700 text-white rounded-xl hover:from-red-700 hover:to-red-800 transition-all duration-200 font-semibold text-base flex items-center justify-center gap-2 shadow-lg hover:shadow-xl">
+                            <i class="fas fa-archive"></i>
+                            Archive Administrator
+                        </button>
+                    </div>
+                </form>
             </div>
         </div>
     </div>
-    
-    <!-- Reset Password Modal -->
-    <div id="resetPasswordModal" class="fixed inset-0 modal-overlay overflow-y-auto h-full w-full hidden z-50">
-        <div class="relative top-20 mx-auto p-5 w-96 modal-content">
-            <div class="bg-white rounded-xl shadow-xl overflow-hidden">
-                <div class="p-6">
-                    <div class="text-center mb-6">
-                        <div class="mx-auto flex items-center justify-center h-16 w-16 rounded-full" style="background-color: #233754;">
-                            <i class="fas fa-key text-white text-2xl"></i>
+</div>
+
+<!-- Reset Password Modal -->
+<div id="resetPasswordModal" class="fixed inset-0 modal-overlay overflow-y-auto h-full w-full hidden z-50">
+    <div class="relative top-16 mx-auto p-5 w-full max-w-2xl modal-content">
+        <div class="bg-white rounded-xl shadow-2xl overflow-hidden border border-gray-200">
+            <div class="bg-gradient-to-r from-blue-900 to-blue-800 px-8 py-6">
+                <div class="flex items-center justify-between">
+                    <div class="flex items-center gap-4">
+                        <div class="flex items-center justify-center h-16 w-16 rounded-full bg-white/10 backdrop-blur-sm">
+                            <i class="fas fa-key text-white text-3xl"></i>
                         </div>
-                        <h3 class="text-lg font-semibold text-gray-900 mb-2">Reset Password</h3>
-                        <p class="text-sm text-gray-600" id="resetMessage">
-                            Reset password for <span id="resetUsername" class="font-semibold" style="color: #233754;"></span>
-                        </p>
+                        <div>
+                            <h3 class="text-2xl font-bold text-white">Reset Administrator Password</h3>
+                            <p class="text-blue-100 text-base mt-1.5">Update password for <span id="resetUsername" class="font-semibold text-white"></span></p>
+                        </div>
                     </div>
-                    <form id="resetPasswordForm" method="POST" class="space-y-4">
-                        <input type="hidden" name="id" id="resetId">
-                        <input type="hidden" name="reset_password" value="1">
-                        <div>
-                            <label class="block text-sm font-medium text-gray-700 mb-2">
-                                New Password
-                            </label>
-                            <div class="relative">
-                                <input type="password" name="new_password" id="newPasswordReset" required 
-                                       class="input-field w-full pr-10 focus:border-blue-800 focus:ring-2 focus:ring-blue-800/20"
-                                       oninput="validateResetPassword()">
-                                <button type="button" class="absolute right-3 top-1/2 transform -translate-y-1/2 text-gray-400 hover:text-gray-600 focus:outline-none"
-                                        onclick="togglePasswordVisibility('newPasswordReset', 'newPasswordToggle')">
-                                    <i id="newPasswordToggle" class="fas fa-eye"></i>
-                                </button>
-                            </div>
-                            <div class="password-requirements mt-2" id="resetPasswordRequirements">
-                                <div class="password-requirement" id="reset-req-length">
-                                    <span class="password-requirement-icon invalid">✗</span>
-                                    <span>At least 8 characters</span>
-                                </div>
-                                <div class="password-requirement" id="reset-req-uppercase">
-                                    <span class="password-requirement-icon invalid">✗</span>
-                                    <span>At least one uppercase letter</span>
-                                </div>
-                                <div class="password-requirement" id="reset-req-lowercase">
-                                    <span class="password-requirement-icon invalid">✗</span>
-                                    <span>At least one lowercase letter</span>
-                                </div>
-                                <div class="password-requirement" id="reset-req-number">
-                                    <span class="password-requirement-icon invalid">✗</span>
-                                    <span>At least one number</span>
-                                </div>
-                                <div class="password-requirement" id="reset-req-special">
-                                    <span class="password-requirement-icon invalid">✗</span>
-                                    <span>At least one special character</span>
-                                </div>
-                                <div class="password-strength-meter">
-                                    <div class="password-strength-meter-fill" id="resetPasswordStrength" style="width: 0%; background-color: #ef4444;"></div>
-                                </div>
-                            </div>
-                        </div>
-                        <div>
-                            <label class="block text-sm font-medium text-gray-700 mb-2">
-                                Confirm Password
-                            </label>
-                            <div class="relative">
-                                <input type="password" name="confirm_password" id="confirmPasswordReset" required
-                                       class="input-field w-full pr-10 focus:border-blue-800 focus:ring-2 focus:ring-blue-800/20"
-                                       oninput="validateResetPasswordMatch()">
-                                <button type="button" class="absolute right-3 top-1/2 transform -translate-y-1/2 text-gray-400 hover:text-gray-600 focus:outline-none"
-                                        onclick="togglePasswordVisibility('confirmPasswordReset', 'confirmPasswordToggle')">
-                                    <i id="confirmPasswordToggle" class="fas fa-eye"></i>
-                                </button>
-                            </div>
-                            <div id="resetPasswordMatch" class="mt-2 text-sm hidden">
-                                <span id="resetMatchIcon" class="mr-1"></span>
-                                <span id="resetMatchText"></span>
-                            </div>
-                        </div>
-                        <div class="flex gap-3 pt-4">
-                            <button type="button" onclick="closeResetPasswordModal()" 
-                                    class="flex-1 px-4 py-3 border-2 border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 transition-colors font-medium">
-                                Cancel
-                            </button>
-                            <button type="submit" id="submitPasswordBtn"
-                                    class="flex-1 px-4 py-3 military-btn opacity-50 cursor-not-allowed" disabled>
-                                Reset Password
-                            </button>
-                        </div>
-                    </form>
+                    <button onclick="closeResetPasswordModal()" class="text-white/80 hover:text-white transition-colors">
+                        <i class="fas fa-times text-2xl"></i>
+                    </button>
                 </div>
+            </div>
+            
+            <div class="p-8">
+                <form id="resetPasswordForm" method="POST" class="space-y-6">
+                    <input type="hidden" name="id" id="resetId">
+                    <input type="hidden" name="reset_password" value="1">
+                    
+                    <!-- New Password Field -->
+                    <div class="space-y-3">
+                        <label class="block text-base font-semibold text-gray-700 mb-2">
+                            <i class="fas fa-lock text-blue-600 mr-2"></i>
+                            New Password
+                        </label>
+                        <div class="relative">
+                            <input type="password" 
+                                   name="new_password" 
+                                   id="newPasswordReset" 
+                                   required 
+                                   class="w-full px-5 py-4 text-base border-2 border-gray-200 rounded-xl focus:border-blue-500 focus:ring-2 focus:ring-blue-200 transition-all duration-200 pr-14"
+                                   placeholder="Enter new password"
+                                   oninput="validateResetPassword()">
+                            <button type="button" 
+                                    class="absolute right-4 top-1/2 transform -translate-y-1/2 text-gray-400 hover:text-gray-600 focus:outline-none"
+                                    onclick="togglePasswordVisibility('newPasswordReset', 'newPasswordToggle')">
+                                <i id="newPasswordToggle" class="fas fa-eye text-lg"></i>
+                            </button>
+                        </div>
+                        
+                        <!-- Password Requirements -->
+                        <div class="mt-4 p-5 bg-gray-50 rounded-xl border border-gray-200">
+                            <p class="text-base font-semibold text-gray-700 mb-3 flex items-center">
+                                <i class="fas fa-shield-alt text-blue-600 mr-2"></i>
+                                Password Requirements
+                            </p>
+                            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                <div class="flex items-center text-base" id="reset-req-length">
+                                    <span class="password-requirement-icon invalid mr-3">✗</span>
+                                    <span class="text-gray-600">At least 8 characters</span>
+                                </div>
+                                <div class="flex items-center text-base" id="reset-req-uppercase">
+                                    <span class="password-requirement-icon invalid mr-3">✗</span>
+                                    <span class="text-gray-600">At least one uppercase letter</span>
+                                </div>
+                                <div class="flex items-center text-base" id="reset-req-lowercase">
+                                    <span class="password-requirement-icon invalid mr-3">✗</span>
+                                    <span class="text-gray-600">At least one lowercase letter</span>
+                                </div>
+                                <div class="flex items-center text-base" id="reset-req-number">
+                                    <span class="password-requirement-icon invalid mr-3">✗</span>
+                                    <span class="text-gray-600">At least one number</span>
+                                </div>
+                                <div class="flex items-center text-base md:col-span-2" id="reset-req-special">
+                                    <span class="password-requirement-icon invalid mr-3">✗</span>
+                                    <span class="text-gray-600">At least one special character (!@#$%^&*)</span>
+                                </div>
+                            </div>
+                            <div class="password-strength-meter mt-4">
+                                <div class="password-strength-meter-fill" id="resetPasswordStrength" style="width: 0%; background-color: #ef4444;"></div>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <!-- Confirm Password Field -->
+                    <div class="space-y-3">
+                        <label class="block text-base font-semibold text-gray-700 mb-2">
+                            <i class="fas fa-check-circle text-blue-600 mr-2"></i>
+                            Confirm Password
+                        </label>
+                        <div class="relative">
+                            <input type="password" 
+                                   name="confirm_password" 
+                                   id="confirmPasswordReset" 
+                                   required
+                                   class="w-full px-5 py-4 text-base border-2 border-gray-200 rounded-xl focus:border-blue-500 focus:ring-2 focus:ring-blue-200 transition-all duration-200 pr-14"
+                                   placeholder="Confirm new password"
+                                   oninput="validateResetPasswordMatch()">
+                            <button type="button" 
+                                    class="absolute right-4 top-1/2 transform -translate-y-1/2 text-gray-400 hover:text-gray-600 focus:outline-none"
+                                    onclick="togglePasswordVisibility('confirmPasswordReset', 'confirmPasswordToggle')">
+                                <i id="confirmPasswordToggle" class="fas fa-eye text-lg"></i>
+                            </button>
+                        </div>
+                        
+                        <!-- Password Match Indicator -->
+                        <div id="resetPasswordMatch" class="mt-3 text-base hidden">
+                            <div class="flex items-center bg-red-50 p-4 rounded-xl border border-red-200">
+                                <span id="resetMatchIcon" class="mr-3"></span>
+                                <span id="resetMatchText" class="text-red-700"></span>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <!-- Security Notice -->
+                    <div class="mt-6 p-5 bg-blue-50 rounded-xl border border-blue-200">
+                        <div class="flex items-start gap-3">
+                            <i class="fas fa-shield-alt text-blue-600 text-xl mt-0.5"></i>
+                            <div class="text-base text-blue-800">
+                                <p class="font-semibold mb-2">Security Notice</p>
+                                <p>The administrator will be notified of this password change and will need to use the new password on their next login attempt.</p>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <!-- Action Buttons -->
+                    <div class="flex gap-4 pt-6 border-t border-gray-200">
+                        <button type="button" 
+                                onclick="closeResetPasswordModal()" 
+                                class="flex-1 px-6 py-5 border-2 border-gray-300 text-gray-700 rounded-xl hover:bg-gray-50 transition-colors font-semibold text-lg flex items-center justify-center gap-3">
+                            <i class="fas fa-times text-xl"></i>
+                            Cancel
+                        </button>
+                        <button type="submit" 
+                                id="submitPasswordBtn"
+                                class="flex-1 px-6 py-5 bg-gradient-to-r from-blue-600 to-blue-700 text-white rounded-xl hover:from-blue-700 hover:to-blue-800 transition-all duration-200 font-semibold text-lg flex items-center justify-center gap-3 shadow-lg hover:shadow-xl opacity-50 cursor-not-allowed" 
+                                disabled>
+                            <i class="fas fa-key text-xl"></i>
+                            Reset Password
+                        </button>
+                    </div>
+                </form>
             </div>
         </div>
     </div>
+</div>
     
-    <!-- Update Status Modal -->
-    <div id="updateStatusModal" class="fixed inset-0 modal-overlay overflow-y-auto h-full w-full hidden z-50">
-        <div class="relative top-20 mx-auto p-5 w-96 modal-content">
-            <div class="bg-white rounded-xl shadow-xl overflow-hidden">
-                <div class="p-6">
-                    <div class="text-center mb-6">
-                        <div class="mx-auto flex items-center justify-center h-16 w-16 rounded-full bg-blue-100 mb-4">
-                            <i class="fas fa-user-check text-blue-600 text-2xl"></i>
+ <!-- Update Status Modal -->
+<div id="updateStatusModal" class="fixed inset-0 modal-overlay overflow-y-auto h-full w-full hidden z-50">
+    <div class="relative top-16 mx-auto p-5 w-full max-w-2xl modal-content">
+        <div class="bg-white rounded-xl shadow-2xl overflow-hidden border border-gray-200">
+            <div class="bg-gradient-to-r from-blue-600 to-blue-700 px-8 py-6">
+                <div class="flex items-center justify-between">
+                    <div class="flex items-center gap-4">
+                        <div class="flex items-center justify-center h-14 w-14 rounded-full bg-white/10 backdrop-blur-sm">
+                            <i class="fas fa-user-check text-white text-2xl"></i>
                         </div>
-                        <h3 class="text-lg font-semibold text-gray-900 mb-2">Update Account Status</h3>
-                        <p class="text-sm text-gray-600">
-                            Update account status for <span id="statusUsername" class="font-semibold text-blue-700"></span>
+                        <div>
+                            <h3 class="text-xl font-bold text-white">Update Account Status</h3>
+                            <p class="text-blue-100 text-sm mt-1">Change status for <span id="statusUsername" class="font-semibold text-white"></span></p>
+                        </div>
+                    </div>
+                    <button onclick="closeUpdateStatusModal()" class="text-white/80 hover:text-white transition-colors">
+                        <i class="fas fa-times text-xl"></i>
+                    </button>
+                </div>
+            </div>
+            
+            <div class="p-8">
+                <div class="text-center mb-6">
+                    <div class="mx-auto flex items-center justify-center h-20 w-20 rounded-full bg-blue-50 mb-4 border-4 border-blue-100">
+                        <i class="fas fa-user-shield text-blue-600 text-3xl"></i>
+                    </div>
+                    <h4 class="text-lg font-semibold text-gray-900 mb-3">
+                        Change Administrator Account Status
+                    </h4>
+                    <p class="text-gray-600 text-sm max-w-md mx-auto">
+                        Update the account status to control access and permissions. Status changes will take effect immediately.
+                    </p>
+                </div>
+                
+                <form id="updateStatusForm" method="POST" class="space-y-6">
+                    <input type="hidden" name="id" id="statusId">
+                    <input type="hidden" name="update_status" value="1">
+                    
+                    <div class="space-y-2">
+                        <label class="block text-sm font-semibold text-gray-700 mb-2">
+                            <i class="fas fa-toggle-on text-blue-600 mr-2"></i>
+                            New Status <span class="text-red-500">*</span>
+                        </label>
+                        <select name="account_status" required class="w-full px-5 py-4 text-base border-2 border-gray-200 rounded-xl focus:border-blue-500 focus:ring-2 focus:ring-blue-200 transition-all duration-200 appearance-none bg-white" id="statusSelect" style="background-image: url('data:image/svg+xml;utf8,<svg xmlns=%22http://www.w3.org/2000/svg%22 fill=%22none%22 viewBox=%220 0 24 24%22 stroke=%22%234a5568%22><path stroke-linecap=%22round%22 stroke-linejoin=%22round%22 stroke-width=%222%22 d=%22M19 9l-7 7-7-7%22></path></svg>'); background-repeat: no-repeat; background-position: right 1rem center; background-size: 1.5rem;">
+                            <option value="pending">Pending</option>
+                            <option value="approved">Approved</option>
+                            <option value="denied">Denied</option>
+                        </select>
+                        <p class="text-xs text-gray-500 mt-2 flex items-center gap-1">
+                            <i class="fas fa-info-circle"></i>
+                            Select the new status for this administrator account
                         </p>
                     </div>
-                    <form id="updateStatusForm" method="POST" class="space-y-4">
-                        <input type="hidden" name="id" id="statusId">
-                        <input type="hidden" name="update_status" value="1">
-                        <div>
-                            <label class="block text-sm font-medium text-gray-700 mb-2">
-                                New Status <span class="text-red-500">*</span>
-                            </label>
-                            <select name="account_status" required class="select-field w-full" id="statusSelect">
-                                <option value="pending">Pending</option>
-                                <option value="approved">Approved</option>
-                                <option value="denied">Denied</option>
-                            </select>
-                        </div>
-                        <div>
-                            <label class="block text-sm font-medium text-gray-700 mb-2">
-                                Reason for Status Change (Optional)
-                            </label>
-                            <textarea name="status_reason" 
-                                      class="input-field w-full text-sm"
-                                      rows="3"
-                                      placeholder="Provide a reason for changing the status..."></textarea>
-                        </div>
-                        <div class="flex gap-3 pt-4">
-                            <button type="button" onclick="closeUpdateStatusModal()" 
-                                    class="flex-1 px-4 py-3 border-2 border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 transition-colors font-medium">
-                                Cancel
-                            </button>
-                            <button type="submit" 
-                                    class="flex-1 px-4 py-3 bg-gradient-to-r from-blue-600 to-blue-700 text-white rounded-lg hover:from-blue-700 hover:to-blue-800 transition-colors font-medium">
-                                Update Status
-                            </button>
-                        </div>
-                    </form>
-                </div>
+                    
+                    <div class="space-y-2">
+                        <label class="block text-sm font-semibold text-gray-700 mb-2">
+                            <i class="fas fa-pen text-blue-600 mr-2"></i>
+                            Reason for Status Change <span class="text-gray-400 font-normal">(Optional)</span>
+                        </label>
+                        <textarea name="status_reason" 
+                                  class="w-full px-5 py-4 text-base border-2 border-gray-200 rounded-xl focus:border-blue-500 focus:ring-2 focus:ring-blue-200 transition-all duration-200"
+                                  rows="4"
+                                  placeholder="Provide a reason for changing the administrator's status..."></textarea>
+                        <p class="text-xs text-gray-500 mt-2 flex items-center gap-1">
+                            <i class="fas fa-info-circle"></i>
+                            This reason will be logged for audit purposes
+                        </p>
+                    </div>    
+                    <!-- Action Buttons -->
+                    <div class="flex gap-4 pt-6 border-t border-gray-200">
+                        <button type="button" 
+                                onclick="closeUpdateStatusModal()" 
+                                class="flex-1 px-6 py-4 border-2 border-gray-300 text-gray-700 rounded-xl hover:bg-gray-50 transition-colors font-semibold text-base flex items-center justify-center gap-2">
+                            <i class="fas fa-times"></i>
+                            Cancel
+                        </button>
+                        <button type="submit" 
+                                class="flex-1 px-6 py-4 bg-gradient-to-r from-blue-600 to-blue-700 text-white rounded-xl hover:from-blue-700 hover:to-blue-800 transition-all duration-200 font-semibold text-base flex items-center justify-center gap-2 shadow-lg hover:shadow-xl">
+                            <i class="fas fa-save"></i>
+                            Update Status
+                        </button>
+                    </div>
+                </form>
             </div>
         </div>
     </div>
-    
+</div>
     <!-- JavaScript -->
     <script>
         // Toast notification functions
@@ -1807,6 +2226,19 @@ if ($action === 'edit' && isset($_GET['id'])) {
             window.location.reload();
         }
         
+        // Profile picture preview function
+        function previewProfilePicture(event) {
+            const file = event.target.files[0];
+            if (file) {
+                const reader = new FileReader();
+                reader.onload = function(e) {
+                    document.getElementById('previewImage').src = e.target.result;
+                    document.getElementById('profilePicturePreview').classList.remove('hidden');
+                }
+                reader.readAsDataURL(file);
+            }
+        }
+        
         // Initialize animations and search functionality
         document.addEventListener('DOMContentLoaded', function() {
             // Add fade-in animation to table rows
@@ -1814,6 +2246,34 @@ if ($action === 'edit' && isset($_GET['id'])) {
             tableRows.forEach((row, index) => {
                 row.style.animationDelay = `${index * 0.05}s`;
                 row.classList.add('animate-fade-in');
+            });
+            
+            // Make admin rows clickable to open the add/edit form (ignore controls inside row)
+            const adminRows = document.querySelectorAll('#adminTableBody tr.clickable-admin-row');
+            const interactiveSelectors = 'a, button, input, select, textarea, label';
+            const openAdminEditForm = (row) => {
+                const editUrl = row.dataset.editUrl;
+                if (editUrl) {
+                    window.location.href = editUrl;
+                }
+            };
+
+            adminRows.forEach((row) => {
+                row.addEventListener('click', (event) => {
+                    if (event.defaultPrevented) return;
+                    if (event.target.closest(interactiveSelectors)) return;
+
+                    openAdminEditForm(row);
+                });
+
+                row.addEventListener('keydown', (event) => {
+                    if (event.defaultPrevented) return;
+                    if (event.target.closest(interactiveSelectors)) return;
+                    if (event.key !== 'Enter' && event.key !== ' ') return;
+
+                    event.preventDefault();
+                    openAdminEditForm(row);
+                });
             });
             
             // Show success/error messages as toasts

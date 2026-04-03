@@ -1,6 +1,8 @@
 <?php
 // includes/qr_attendance_helper.php
 
+require_once __DIR__ . '/attendance_status_helper.php';
+
 /**
  * Parse and validate event QR code data
  */
@@ -95,42 +97,45 @@ function getCadetAttendanceStats($pdo, $cadet_id) {
         'present' => 0,
         'late' => 0,
         'absent' => 0,
+        'excuse' => 0,
         'attendance_rate' => 0
     ];
     
     try {
-        // Get total events that have occurred
-        $total_stmt = $pdo->prepare("
-            SELECT COUNT(*) as total
-            FROM events
-            WHERE deleted_at IS NULL
-            AND status != 'cancelled'
-            AND CONCAT(event_date, ' ', end_time) < NOW()
+        $attendance_status_sql = rotcBuildUnifiedAttendanceStatusSql('eas', 'excused');
+
+        $completed_event_sql = "
+            CASE
+                WHEN e.end_time >= e.start_time THEN CONCAT(e.event_date, ' ', e.end_time)
+                ELSE DATE_ADD(CONCAT(e.event_date, ' ', e.end_time), INTERVAL 1 DAY)
+            END
+        ";
+
+        $att_stmt = $pdo->prepare("
+            SELECT 
+                COUNT(*) as total_events,
+                SUM(CASE WHEN {$attendance_status_sql} = 'present' THEN 1 ELSE 0 END) as present_count,
+                SUM(CASE WHEN {$attendance_status_sql} = 'late' THEN 1 ELSE 0 END) as late_count,
+                SUM(CASE WHEN {$attendance_status_sql} = 'excused' THEN 1 ELSE 0 END) as excuse_count,
+                SUM(CASE WHEN {$attendance_status_sql} = 'absent' THEN 1 ELSE 0 END) as absent_count
+            FROM events e
+            LEFT JOIN event_attendance_summary eas
+                ON eas.event_id = e.id AND eas.cadet_id = ?
+            WHERE e.deleted_at IS NULL
+            AND e.status != 'cancelled'
+            AND {$completed_event_sql} < NOW()
         ");
-        $total_stmt->execute();
-        $stats['total_events'] = $total_stmt->fetchColumn();
+        $att_stmt->execute([$cadet_id]);
+        $att_data = $att_stmt->fetch(PDO::FETCH_ASSOC) ?: [];
+
+        $stats['total_events'] = (int) ($att_data['total_events'] ?? 0);
+        $stats['present'] = (int) ($att_data['present_count'] ?? 0);
+        $stats['late'] = (int) ($att_data['late_count'] ?? 0);
+        $stats['excuse'] = (int) ($att_data['excuse_count'] ?? 0);
+        $stats['absent'] = (int) ($att_data['absent_count'] ?? 0);
         
         if ($stats['total_events'] > 0) {
-            // Get cadet attendance stats
-            $att_stmt = $pdo->prepare("
-                SELECT 
-                    COUNT(*) as attended,
-                    SUM(CASE WHEN check_in_status = 'late' THEN 1 ELSE 0 END) as late_count,
-                    SUM(CASE WHEN check_in_status = 'absent' OR check_in_time IS NULL THEN 1 ELSE 0 END) as absent_count
-                FROM event_attendance_summary eas
-                JOIN events e ON eas.event_id = e.id
-                WHERE eas.cadet_id = ?
-                AND e.deleted_at IS NULL
-                AND CONCAT(e.event_date, ' ', e.end_time) < NOW()
-            ");
-            $att_stmt->execute([$cadet_id]);
-            $att_data = $att_stmt->fetch(PDO::FETCH_ASSOC);
-            
-            $stats['present'] = intval($att_data['attended'] ?? 0);
-            $stats['late'] = intval($att_data['late_count'] ?? 0);
-            $stats['absent'] = intval($att_data['absent_count'] ?? 0);
-            
-            // Calculate attendance rate (present + late) / total
+            // Attendance rate counts completed attendances (present + late) against all past events.
             $stats['attendance_rate'] = round(($stats['present'] + $stats['late']) / $stats['total_events'] * 100, 1);
         }
         

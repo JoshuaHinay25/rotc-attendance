@@ -4,6 +4,7 @@
 
 require_once '../config/database.php';
 require_once '../includes/auth_check.php';
+require_once '../includes/attendance_status_helper.php';
 requireAdminLogin();
 
 // Enable error reporting for debugging (remove in production)
@@ -15,17 +16,11 @@ $filter_platoon = isset($_GET['platoon']) ? $_GET['platoon'] : '';
 $filter_company = isset($_GET['company']) ? $_GET['company'] : '';
 $filter_cadet = isset($_GET['cadet_id']) ? intval($_GET['cadet_id']) : 0;
 $filter_event = isset($_GET['event_id']) ? intval($_GET['event_id']) : 0;
-$filter_date_from = isset($_GET['date_from']) ? $_GET['date_from'] : date('Y-m-01');
-$filter_date_to = isset($_GET['date_to']) ? $_GET['date_to'] : date('Y-m-t');
-$filter_status = isset($_GET['status']) ? $_GET['status'] : '';
+$filter_status = rotcNormalizeAttendanceStatus(isset($_GET['status']) ? $_GET['status'] : '', 'excuse', true) ?? '';
 $filter_search = isset($_GET['search']) ? trim($_GET['search']) : '';
 $is_csv_export = isset($_GET['export']) && $_GET['export'] === 'csv';
-
-// Chart filter - number of events to show
-$chart_events_count = isset($_GET['chart_events']) ? intval($_GET['chart_events']) : 5;
-if (!in_array($chart_events_count, [1, 3, 5])) {
-    $chart_events_count = 5;
-}
+$is_print_view = isset($_GET['view']) && $_GET['view'] === 'print';
+$attendance_status_expr = rotcBuildUnifiedAttendanceStatusSql('eas', 'excuse');
 
 // Pagination controls (server-side for large datasets)
 $per_page_options = [25, 50, 100, 200, 500];
@@ -53,7 +48,7 @@ $companies = $pdo->query("
 
 // Get all cadets for dropdown
 $cadets = $pdo->query("
-    SELECT id, first_name, last_name, username, platoon, company
+    SELECT id, first_name, last_name, email, platoon, company
     FROM cadet_accounts
     WHERE is_archived = FALSE AND status = 'approved'
     ORDER BY last_name, first_name
@@ -102,7 +97,7 @@ $select_clause = "
         c.id as cadet_id,
         c.first_name,
         c.last_name,
-        c.username,
+        c.email,
         c.platoon,
         c.company,
         c.course,
@@ -114,19 +109,13 @@ $select_clause = "
         e.location,
         eas.check_in_time,
         eas.check_out_time,
-        COALESCE(eas.check_in_status, 'absent') as status,
-        COALESCE(eas.check_out_status, 'absent') as check_out_status,
+        NULLIF(eas.check_in_status, '') as raw_check_in_status,
+        NULLIF(eas.check_out_status, '') as raw_check_out_status,
+        ({$attendance_status_expr}) as attendance_status,
         eas.is_late_check_in,
         eas.is_early_check_out,
         eas.total_duration_minutes,
         eas.remarks,
-        CASE 
-            WHEN eas.check_in_status = 'present' THEN 'Present'
-            WHEN eas.check_in_status = 'late' THEN 'Late'
-            WHEN eas.check_in_status = 'absent' THEN 'Absent'
-            WHEN eas.check_in_status IN ('excuse', 'excused') THEN 'Excuse'
-            ELSE 'Absent'
-        END as status_display,
         TIMEDIFF(eas.check_out_time, eas.check_in_time) as duration_formatted
 ";
 
@@ -140,14 +129,9 @@ $where_clause = "
     WHERE c.is_archived = FALSE
     AND c.status = 'approved'
     AND e.deleted_at IS NULL
-    AND (e.event_date BETWEEN :date_from AND :date_to OR :event_filter > 0)
 ";
 
-$params = [
-    'date_from' => $filter_date_from,
-    'date_to' => $filter_date_to,
-    'event_filter' => $filter_event
-];
+$params = [];
 
 // Apply independent platoon filter (always applied if selected)
 if (!empty($filter_platoon)) {
@@ -175,12 +159,8 @@ if ($filter_event > 0) {
 
 // Apply status filter
 if (!empty($filter_status)) {
-    if ($filter_status === 'excuse') {
-        $where_clause .= " AND COALESCE(eas.check_in_status, 'absent') IN ('excuse', 'excused')";
-    } else {
-        $where_clause .= " AND COALESCE(eas.check_in_status, 'absent') = :status";
-        $params['status'] = $filter_status;
-    }
+    $where_clause .= " AND ({$attendance_status_expr}) = :status";
+    $params['status'] = $filter_status;
 }
 
 // Apply search filter
@@ -188,14 +168,14 @@ if (!empty($filter_search)) {
     $where_clause .= " AND (
         c.first_name LIKE :search_first
         OR c.last_name LIKE :search_last
-        OR c.username LIKE :search_username
+        OR c.email LIKE :search_email
         OR e.event_name LIKE :search_event
         OR CONCAT(c.first_name, ' ', c.last_name) LIKE :search_fullname
     )";
     $search_value = '%' . $filter_search . '%';
     $params['search_first'] = $search_value;
     $params['search_last'] = $search_value;
-    $params['search_username'] = $search_value;
+    $params['search_email'] = $search_value;
     $params['search_event'] = $search_value;
     $params['search_fullname'] = $search_value;
 }
@@ -206,6 +186,619 @@ $bindNamedParams = static function(PDOStatement $stmt, array $bindParams): void 
         $stmt->bindValue(':' . $key, $value, is_int($value) ? PDO::PARAM_INT : PDO::PARAM_STR);
     }
 };
+
+function buildReportsUrl(array $params = []): string {
+    $filtered_params = [];
+
+    foreach ($params as $key => $value) {
+        if ($value === '' || $value === null || $value === 0 || $value === '0') {
+            continue;
+        }
+
+        $filtered_params[$key] = $value;
+    }
+
+    $query_string = http_build_query($filtered_params);
+    return 'reports.php' . ($query_string !== '' ? '?' . $query_string : '');
+}
+
+function captureReportsTemplate(string $template_path): string {
+    if (!file_exists($template_path)) {
+        return '';
+    }
+
+    ob_start();
+    include $template_path;
+    return (string)ob_get_clean();
+}
+
+function getReportsPrintStylesheet(): string {
+    $stylesheet_path = __DIR__ . '/../assets/css/print_styles.css';
+    if (!file_exists($stylesheet_path)) {
+        return '';
+    }
+
+    $stylesheet = file_get_contents($stylesheet_path);
+    return $stylesheet === false ? '' : $stylesheet;
+}
+
+function formatReportStatusLabel(?string $status): string {
+    return rotcFormatAttendanceStatusLabel($status, 'Absent');
+}
+
+function formatReportStatusClass(?string $status): string {
+    $normalized_status = rotcNormalizeAttendanceStatus($status, 'excuse');
+    return 'status-' . $normalized_status;
+}
+
+function normalizeReportAttendanceRecord(array $record): array {
+    $record = rotcNormalizeAttendanceDisplayRecord($record);
+    $record['check_in_display'] = rotcFormatAttendanceTimeDisplay(
+        $record['check_in_time'] ?? null,
+        $record['check_in_status'] ?? 'absent',
+        'check_in'
+    );
+    $record['check_out_display'] = rotcFormatAttendanceTimeDisplay(
+        $record['check_out_time'] ?? null,
+        $record['check_out_status'] ?? 'absent',
+        'check_out'
+    );
+    $record['attendance_status_class'] = formatReportStatusClass($record['attendance_status'] ?? 'absent');
+
+    return $record;
+}
+
+function formatReportTimeValue(?string $time): string {
+    $trimmed_time = trim((string)$time);
+    if ($trimmed_time === '' || $trimmed_time === '00:00:00') {
+        return 'N/A';
+    }
+
+    $timestamp = strtotime($trimmed_time);
+    return $timestamp !== false ? date('g:i A', $timestamp) : $trimmed_time;
+}
+
+function formatReportCompanyLabel(?string $company): string {
+    $trimmed_company = strtoupper(trim((string)$company));
+    if ($trimmed_company === '') {
+        return 'UNASSIGNED COMPANY';
+    }
+
+    $company_with_suffix = ['ALPHA', 'BRAVO', 'CHARLIE', 'DELTA', 'ECHO', 'FOXTROT'];
+    return in_array($trimmed_company, $company_with_suffix, true)
+        ? $trimmed_company . ' COMPANY'
+        : $trimmed_company;
+}
+
+function formatReportPlatoonLabel(?string $platoon): string {
+    $trimmed_platoon = trim((string)$platoon);
+    if ($trimmed_platoon === '') {
+        return 'UNASSIGNED PLATOON';
+    }
+
+    if (ctype_digit($trimmed_platoon)) {
+        $number = (int)$trimmed_platoon;
+        $suffix = 'TH';
+        $last_two_digits = $number % 100;
+
+        if ($last_two_digits < 11 || $last_two_digits > 13) {
+            $last_digit = $number % 10;
+            if ($last_digit === 1) {
+                $suffix = 'ST';
+            } elseif ($last_digit === 2) {
+                $suffix = 'ND';
+            } elseif ($last_digit === 3) {
+                $suffix = 'RD';
+            }
+        }
+
+        return $number . $suffix . ' PLATOON';
+    }
+
+    return strtoupper($trimmed_platoon) . ' PLATOON';
+}
+
+function getReportsPrintDocumentStyles(): string {
+    return <<<'CSS'
+/* ── Page setup ── */
+@page {
+    size: A4 portrait;
+    margin: 10mm 12mm 2.54mm 12mm;
+}
+
+* { box-sizing: border-box; }
+
+body {
+    font-family: Arial, sans-serif;
+    font-size: 9pt;
+    line-height: 1.3;
+    color: #000;
+    background: #fff;
+    padding-bottom: 100px;
+}
+
+/* ── Report page title ── */
+.roster-title {
+    margin: 6px 0 12px;
+    text-align: center;
+    font-size: 13pt;
+    font-weight: bold;
+    letter-spacing: 2px;
+    text-transform: uppercase;
+}
+
+.roster-meta {
+    text-align: center;
+    font-size: 8pt;
+    color: #444;
+    margin-bottom: 8px;
+}
+
+/* ── Active-filter summary bar ── */
+.report-filter-summary {
+    margin-bottom: 10px;
+    border: 1px solid #999;
+    padding: 5px 10px;
+    font-size: 8pt;
+    background: #f7f7f7;
+}
+
+/* ── EVENT BLOCK — one per event, page-break before each new event ── */
+.event-block {
+    margin-bottom: 20px;
+    page-break-before: auto;
+}
+
+.event-block + .event-block {
+    page-break-before: always;
+}
+
+/* Event info box — mimics the form in the image */
+.event-info-box {
+    width: 100%;
+    border-collapse: collapse;
+    border: 1.5px solid #000;
+    margin-bottom: 0;
+    table-layout: fixed;
+}
+
+.event-info-box td {
+    padding: 5px 8px;
+    font-size: 9pt;
+    border: 1px solid #000;
+    vertical-align: middle;
+}
+
+.event-info-box .info-label {
+    font-weight: bold;
+    width: 14%;
+    background: #ececec;
+    text-transform: uppercase;
+    font-size: 8pt;
+    white-space: nowrap;
+}
+
+.event-info-box .info-colon {
+    width: 2%;
+    text-align: center;
+    background: #ececec;
+    font-weight: bold;
+}
+
+.event-info-box .info-value {
+    width: 34%;
+}
+
+/* ── Company banner inside an event ── */
+.company-block {
+    margin-top: 16px;
+    page-break-inside: avoid;
+}
+
+.company-heading {
+    background: #1a1a2e;
+    color: #fff;
+    padding: 5px 10px;
+    font-size: 10.5pt;
+    font-weight: bold;
+    text-transform: uppercase;
+    letter-spacing: 1.2px;
+    border: 1.5px solid #000;
+    text-align: center;
+    margin-bottom: 8px;
+}
+
+/* ── Platoon block ── */
+.platoon-block {
+    margin-bottom: 16px;
+    page-break-inside: avoid;
+}
+
+.platoon-heading {
+    background: #3a3a5c;
+    color: #fff;
+    padding: 4px 10px;
+    font-size: 9pt;
+    font-weight: bold;
+    text-transform: uppercase;
+    letter-spacing: 0.6px;
+    border: 1px solid #000;
+    border-bottom: none;
+    text-align: center;
+}
+
+/* ── Attendance table ── */
+.roster-table {
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+    border: 1px solid #000;
+}
+
+.roster-table th {
+    background: #d4d4d4;
+    font-weight: bold;
+    text-transform: uppercase;
+    font-size: 7.5pt;
+    letter-spacing: 0.2px;
+    text-align: center;
+    padding: 4px 5px;
+    border: 1px solid #000;
+}
+
+.roster-table td {
+    padding: 4px 5px;
+    border: 1px solid #000;
+    font-size: 8.5pt;
+    vertical-align: middle;
+    word-wrap: break-word;
+}
+
+/* Alternating row tint */
+.roster-table tbody tr:nth-child(even) td {
+    background: #f5f5f5;
+}
+
+/* Column widths — portrait A4, no event/date column (shown in header) */
+.col-num  { width: 6%;  text-align: center; }
+.col-name { width: 44%; }
+.col-ci   { width: 20%; text-align: center; }
+.col-co   { width: 20%; text-align: center; }
+.col-stat { width: 10%; text-align: center; }
+
+.report-cell-time,
+.report-cell-status { white-space: nowrap; }
+
+/* Status pill */
+.status-pill {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 8px;
+    font-size: 7pt;
+    font-weight: bold;
+    text-transform: uppercase;
+}
+.status-present { color: #000; }
+.status-late    { color: #000; }
+.status-absent  { color: #000; }
+.status-excuse  { color: #000; }
+
+/* Subtotal row */
+.roster-subtotal td {
+    background: #eaeaea !important;
+    font-weight: bold;
+    font-size: 7.5pt;
+    border-top: 1.5px solid #777;
+}
+
+/* Empty state */
+.roster-empty {
+    margin-top: 24px;
+    border: 1px solid #000;
+    padding: 20px;
+    text-align: center;
+    font-size: 11pt;
+}
+
+/* ── Overall summary table ── */
+.summary-table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 18px;
+    page-break-inside: avoid;
+    border: 1.5px solid #000;
+}
+
+.summary-table th {
+    background: #1a1a2e;
+    color: #fff;
+    padding: 5px 8px;
+    font-size: 8pt;
+    text-align: center;
+    border: 1px solid #000;
+    text-transform: uppercase;
+}
+
+.summary-table td {
+    padding: 4px 8px;
+    font-size: 8.5pt;
+    border: 1px solid #000;
+    text-align: center;
+}
+
+.summary-table tbody tr:nth-child(even) td { background: #f5f5f5; }
+
+/* ── Print colour preservation ── */
+@media print {
+    .no-print { display: none !important; }
+
+    .company-heading,
+    .platoon-heading,
+    .roster-table th,
+    .summary-table th,
+    .event-info-box .info-label {
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+    }
+
+    .roster-table tbody tr:nth-child(even) td,
+    .summary-table tbody tr:nth-child(even) td {
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+    }
+
+    .status-pill {
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+    }
+}
+CSS;
+}
+
+function renderReportsPrintBodyHtml(array $records, array $filters): string {
+    // ── Active-filter label list ─────────────────────────────────────────────
+    $active_filters = [];
+    if ($filters['event_label'] !== '')  $active_filters[] = 'Event: '   . $filters['event_label'];
+    if ($filters['cadet_label'] !== '')  $active_filters[] = 'Cadet: '   . $filters['cadet_label'];
+    if ($filters['company']     !== '')  $active_filters[] = 'Company: ' . strtoupper($filters['company']);
+    if ($filters['platoon']     !== '')  $active_filters[] = 'Platoon: ' . $filters['platoon'];
+    if ($filters['status']      !== '')  $active_filters[] = 'Status: '  . formatReportStatusLabel($filters['status']);
+    if ($filters['search']      !== '')  $active_filters[] = 'Search: '  . $filters['search'];
+
+    // ── Group: event_id → company → platoon → rows ──────────────────────────
+    // Preserves event meta (name, date, location, start_time, end_time) from first row per event
+    $events_grouped = [];   // [event_id => ['meta' => […], 'companies' => [comp => [plat => [rows]]]]]
+    foreach ($records as $rec) {
+        $eid     = (int)($rec['event_id'] ?? 0);
+        $comp    = strtoupper(trim((string)($rec['company'] ?? '')));
+        $platoon = trim((string)($rec['platoon'] ?? ''));
+
+        if (!isset($events_grouped[$eid])) {
+            $events_grouped[$eid] = [
+                'meta' => [
+                    'event_name' => $rec['event_name']  ?? '',
+                    'event_date' => $rec['event_date']  ?? '',
+                    'location'   => $rec['location']    ?? '',
+                    'start_time' => $rec['start_time']  ?? '',
+                    'end_time'   => $rec['end_time']    ?? '',
+                ],
+                'companies' => [],
+            ];
+        }
+        $events_grouped[$eid]['companies'][$comp][$platoon][] = $rec;
+    }
+
+    // Sort events by date, then name
+    uasort($events_grouped, static function (array $a, array $b): int {
+        $date_cmp = strcmp((string)$a['meta']['event_date'], (string)$b['meta']['event_date']);
+        return $date_cmp !== 0 ? $date_cmp : strcmp((string)$a['meta']['event_name'], (string)$b['meta']['event_name']);
+    });
+
+    foreach ($events_grouped as &$ev) {
+        ksort($ev['companies']);
+        foreach ($ev['companies'] as &$plats) { ksort($plats); }
+    }
+    unset($ev, $plats);
+
+    // ── Status-pill helper ───────────────────────────────────────────────────
+    $statusPill = static function (?string $status, ?string $label): string {
+        $normalized = rotcNormalizeAttendanceStatus((string)$status, 'excuse') ?? 'absent';
+        $text = htmlspecialchars($label ?? formatReportStatusLabel($status));
+        return '<span class="status-pill status-' . $normalized . '">' . $text . '</span>';
+    };
+
+    // ── Grand totals (across all events) ────────────────────────────────────
+    $grand_total = $grand_present = $grand_late = $grand_absent = $grand_excuse = 0;
+    foreach ($records as $rec) {
+        $s = rotcNormalizeAttendanceStatus($rec['attendance_status'] ?? 'absent', 'excuse') ?? 'absent';
+        $grand_total++;
+        if ($s === 'present')      $grand_present++;
+        elseif ($s === 'late')     $grand_late++;
+        elseif ($s === 'excuse')   $grand_excuse++;
+        else                       $grand_absent++;
+    }
+
+    ob_start();
+    ?>
+    <div class="roster-title">Attendance Report</div>
+
+    <?php if (empty($records)): ?>
+        <div class="roster-empty">No attendance records match the selected report filters.</div>
+    <?php else: ?>
+
+        <?php foreach ($events_grouped as $eid => $ev):
+            $meta          = $ev['meta'];
+            $event_name    = htmlspecialchars((string)$meta['event_name']);
+            $event_date    = !empty($meta['event_date'])
+                                ? htmlspecialchars(date('F j, Y', strtotime((string)$meta['event_date'])))
+                                : 'N/A';
+            $event_loc     = htmlspecialchars((string)($meta['location'] ?: 'N/A'));
+            $event_start   = !empty($meta['start_time']) ? htmlspecialchars(date('g:i A', strtotime((string)$meta['start_time']))) : 'N/A';
+            $event_end     = !empty($meta['end_time'])   ? htmlspecialchars(date('g:i A', strtotime((string)$meta['end_time'])))   : 'N/A';
+            $event_time    = $event_start . ' – ' . $event_end;
+        ?>
+        <div class="event-block">
+
+            <!-- ── Event info header (matches the image form layout) ── -->
+            <table class="event-info-box">
+                <tr>
+                    <td class="info-label">Event Name</td>
+                    <td class="info-colon">:</td>
+                    <td class="info-value"><?php echo $event_name; ?></td>
+                    <td class="info-label">Date</td>
+                    <td class="info-colon">:</td>
+                    <td class="info-value"><?php echo $event_date; ?></td>
+                </tr>
+                <tr>
+                    <td class="info-label">Location</td>
+                    <td class="info-colon">:</td>
+                    <td class="info-value"><?php echo $event_loc; ?></td>
+                    <td class="info-label">Time (Start/End)</td>
+                    <td class="info-colon">:</td>
+                    <td class="info-value"><?php echo $event_time; ?></td>
+                </tr>
+            </table>
+
+            <?php foreach ($ev['companies'] as $company_raw => $platoons):
+                $company_label = formatReportCompanyLabel($company_raw);
+
+                // Company-level totals
+                $comp_present = $comp_late = $comp_absent = $comp_excuse = 0;
+                foreach ($platoons as $rows) {
+                    foreach ($rows as $r) {
+                        $s = rotcNormalizeAttendanceStatus($r['attendance_status'] ?? 'absent', 'excuse') ?? 'absent';
+                        if ($s === 'present')    $comp_present++;
+                        elseif ($s === 'late')   $comp_late++;
+                        elseif ($s === 'excuse') $comp_excuse++;
+                        else                     $comp_absent++;
+                    }
+                }
+                $comp_total = $comp_present + $comp_late + $comp_absent + $comp_excuse;
+            ?>
+            <div class="company-block">
+                <div class="company-heading">
+                    <?php echo htmlspecialchars($company_label); ?>
+                </div>
+
+                <?php foreach ($platoons as $platoon_raw => $rows):
+                    $platoon_label = formatReportPlatoonLabel($platoon_raw);
+                    $plat_present = $plat_late = $plat_absent = $plat_excuse = 0;
+                    foreach ($rows as $r) {
+                        $s = rotcNormalizeAttendanceStatus($r['attendance_status'] ?? 'absent', 'excuse') ?? 'absent';
+                        if ($s === 'present')    $plat_present++;
+                        elseif ($s === 'late')   $plat_late++;
+                        elseif ($s === 'excuse') $plat_excuse++;
+                        else                     $plat_absent++;
+                    }
+                ?>
+                <div class="platoon-block">
+                    <div class="platoon-heading">
+                        <?php echo htmlspecialchars($company_label . ' – ' . $platoon_label); ?>
+                    </div>
+
+                    <table class="roster-table">
+                        <thead>
+                            <tr>
+                                <th class="col-num">#</th>
+                                <th class="col-name">Cadet Name</th>
+                                <th class="col-ci">Check-In Time</th>
+                                <th class="col-co">Check-Out Time</th>
+                                <th class="col-stat">Status</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                        <?php foreach ($rows as $idx => $rec): ?>
+                            <tr>
+                                <td class="col-num"><?php echo $idx + 1; ?></td>
+                                <td class="col-name">
+                                    <?php echo htmlspecialchars(
+                                        trim((string)($rec['last_name'] ?? '') . ', ' . (string)($rec['first_name'] ?? '')) ?: 'N/A'
+                                    ); ?>
+                                </td>
+                                <td class="col-ci report-cell-time">
+                                    <?php echo htmlspecialchars($rec['check_in_display'] ?? formatReportTimeValue($rec['check_in_time'] ?? null)); ?>
+                                </td>
+                                <td class="col-co report-cell-time">
+                                    <?php echo htmlspecialchars($rec['check_out_display'] ?? formatReportTimeValue($rec['check_out_time'] ?? null)); ?>
+                                </td>
+                                <td class="col-stat report-cell-status">
+                                    <?php echo $statusPill($rec['attendance_status'] ?? null, $rec['attendance_status_label'] ?? null); ?>
+                                </td>
+                            </tr>
+                        <?php endforeach; ?>
+                        <!-- Platoon subtotal -->
+                        <tr class="roster-subtotal">
+                            <td colspan="2" style="text-align:right; padding-right:8px;">
+                                Subtotal (<?php echo count($rows); ?> cadets):
+                            </td>
+                            <td colspan="3">
+                                Present:&nbsp;<?php echo $plat_present; ?>
+                                &nbsp; Late:&nbsp;<?php echo $plat_late; ?>
+                                &nbsp; Absent:&nbsp;<?php echo $plat_absent; ?>
+                                &nbsp; Excused:&nbsp;<?php echo $plat_excuse; ?>
+                            </td>
+                        </tr>
+                        </tbody>
+                    </table>
+                </div><!-- /.platoon-block -->
+                <?php endforeach; ?>
+
+            </div><!-- /.company-block -->
+            <?php endforeach; ?>
+
+        </div><!-- /.event-block -->
+        <?php endforeach; ?>
+
+
+
+    <?php endif; ?>
+    <?php
+
+    return trim((string)ob_get_clean());
+}
+
+function renderReportsPrintDocumentHtml(
+    array $records,
+    array $filters,
+    bool $include_controls = false,
+    string $return_url = ''
+): string {
+    $header_html = captureReportsTemplate(__DIR__ . '/../templates_print/print_header.php');
+    $footer_html = captureReportsTemplate(__DIR__ . '/../templates_print/print_footer.php');
+
+    ob_start();
+    ?>
+    <div class="print-container">
+        <?php if ($include_controls): ?>
+            <div class="button-container no-print">
+                <button onclick="window.print()" class="print-button">
+                    <i class="fas fa-print"></i>
+                    PRINT REPORT
+                </button>
+                <a href="<?php echo htmlspecialchars($return_url); ?>" class="back-button">
+                    <i class="fas fa-arrow-left"></i>
+                    BACK TO REPORTS
+                </a>
+            </div>
+        <?php endif; ?>
+
+        <?php echo $header_html; ?>
+        <?php echo renderReportsPrintBodyHtml($records, $filters); ?>
+        <?php echo $footer_html; ?>
+    </div>
+    <?php
+
+    return trim((string)ob_get_clean());
+}
+
+$report_sort_order = "
+    ORDER BY e.event_date ASC,
+             e.event_name ASC,
+             c.company ASC,
+             c.platoon ASC,
+             c.last_name ASC,
+             c.first_name ASC
+";
 
 // Get total records for pagination info
 $count_query = "SELECT COUNT(*) as total " . $from_clause . $where_clause;
@@ -221,8 +814,7 @@ if ($page > $total_pages) {
 $offset = ($page - 1) * $per_page;
 
 // Execute main query (paginated for large dataset handling)
-$query = $select_clause . $from_clause . $where_clause . "
-    ORDER BY e.event_date DESC, c.last_name ASC, c.first_name ASC
+$query = $select_clause . $from_clause . $where_clause . $report_sort_order . "
     LIMIT :limit OFFSET :offset
 ";
 $query_params = $params;
@@ -233,6 +825,7 @@ $stmt = $pdo->prepare($query);
 $bindNamedParams($stmt, $query_params);
 $stmt->execute();
 $report_data = $stmt->fetchAll();
+$report_data = array_map('normalizeReportAttendanceRecord', $report_data);
 
 // Calculate summary statistics
 $summary_query = "
@@ -240,14 +833,10 @@ $summary_query = "
         COUNT(*) as total_records,
         COUNT(DISTINCT c.id) as total_cadets,
         COUNT(DISTINCT e.id) as total_events,
-        SUM(CASE WHEN COALESCE(eas.check_in_status, 'absent') = 'present' THEN 1 ELSE 0 END) as check_in_present_count,
-        SUM(CASE WHEN COALESCE(eas.check_in_status, 'absent') = 'late' THEN 1 ELSE 0 END) as check_in_late_count,
-        SUM(CASE WHEN COALESCE(eas.check_in_status, 'absent') = 'absent' THEN 1 ELSE 0 END) as check_in_absent_count,
-        SUM(CASE WHEN COALESCE(eas.check_in_status, 'absent') IN ('excuse', 'excused') THEN 1 ELSE 0 END) as check_in_excuse_count,
-        SUM(CASE WHEN COALESCE(eas.check_out_status, 'absent') = 'present' THEN 1 ELSE 0 END) as check_out_present_count,
-        SUM(CASE WHEN COALESCE(eas.check_out_status, 'absent') = 'late' THEN 1 ELSE 0 END) as check_out_late_count,
-        SUM(CASE WHEN COALESCE(eas.check_out_status, 'absent') = 'absent' THEN 1 ELSE 0 END) as check_out_absent_count,
-        SUM(CASE WHEN COALESCE(eas.check_out_status, 'absent') IN ('excuse', 'excused') THEN 1 ELSE 0 END) as check_out_excuse_count
+        SUM(CASE WHEN {$attendance_status_expr} = 'present' THEN 1 ELSE 0 END) as present_count,
+        SUM(CASE WHEN {$attendance_status_expr} = 'late' THEN 1 ELSE 0 END) as late_count,
+        SUM(CASE WHEN {$attendance_status_expr} = 'absent' THEN 1 ELSE 0 END) as absent_count,
+        SUM(CASE WHEN {$attendance_status_expr} = 'excuse' THEN 1 ELSE 0 END) as excuse_count
     " . $from_clause . $where_clause;
 
 $summary_stmt = $pdo->prepare($summary_query);
@@ -259,29 +848,18 @@ $summary_stats = [
     'total_records' => $total_records,
     'total_cadets' => (int)($summary_row['total_cadets'] ?? 0),
     'total_events' => (int)($summary_row['total_events'] ?? 0),
-    'present_count' => (int)($summary_row['check_in_present_count'] ?? 0),
-    'late_count' => (int)($summary_row['check_in_late_count'] ?? 0),
-    'absent_count' => (int)($summary_row['check_in_absent_count'] ?? 0),
-    'excuse_count' => (int)($summary_row['check_in_excuse_count'] ?? 0),
-    'check_in_present_count' => (int)($summary_row['check_in_present_count'] ?? 0),
-    'check_in_late_count' => (int)($summary_row['check_in_late_count'] ?? 0),
-    'check_in_absent_count' => (int)($summary_row['check_in_absent_count'] ?? 0),
-    'check_in_excuse_count' => (int)($summary_row['check_in_excuse_count'] ?? 0),
-    'check_out_present_count' => (int)($summary_row['check_out_present_count'] ?? 0),
-    'check_out_late_count' => (int)($summary_row['check_out_late_count'] ?? 0),
-    'check_out_absent_count' => (int)($summary_row['check_out_absent_count'] ?? 0),
-    'check_out_excuse_count' => (int)($summary_row['check_out_excuse_count'] ?? 0),
-    'check_in_attendance_rate' => 0,
-    'check_out_attendance_rate' => 0
+    'present_count' => (int)($summary_row['present_count'] ?? 0),
+    'late_count' => (int)($summary_row['late_count'] ?? 0),
+    'absent_count' => (int)($summary_row['absent_count'] ?? 0),
+    'excuse_count' => (int)($summary_row['excuse_count'] ?? 0),
+    'attendance_rate' => 0
 ];
 
 $total_expected = (int)$summary_stats['total_records'];
-$check_in_attended = $summary_stats['check_in_present_count'] + $summary_stats['check_in_late_count'];
-$check_out_attended = $summary_stats['check_out_present_count'] + $summary_stats['check_out_late_count'];
+$attended_count = $summary_stats['present_count'] + $summary_stats['late_count'];
 
 if ($total_expected > 0) {
-    $summary_stats['check_in_attendance_rate'] = round(($check_in_attended / $total_expected) * 100, 2);
-    $summary_stats['check_out_attendance_rate'] = round(($check_out_attended / $total_expected) * 100, 2);
+    $summary_stats['attendance_rate'] = round(($attended_count / $total_expected) * 100, 2);
 }
 
 $start_record = $total_records > 0 ? ($offset + 1) : 0;
@@ -289,74 +867,12 @@ $end_record = $total_records > 0 ? min($offset + $per_page, $total_records) : 0;
 
 $base_query_params = $_GET;
 unset($base_query_params['page'], $base_query_params['export'], $base_query_params['per_page']);
-$export_query_params = $_GET;
-$export_query_params['export'] = 'csv';
-$export_url = '?' . http_build_query($export_query_params);
 $pagination_start = max(1, $page - 2);
 $pagination_end = min($total_pages, $page + 2);
 
-// Get per-event attendance data for the chart
-$event_chart_query = "
-    SELECT 
-        e.id,
-        e.event_name,
-        e.event_date,
-        DATE_FORMAT(e.event_date, '%b %d, %Y') as formatted_date,
-        COUNT(DISTINCT c.id) as total_cadets,
-        COUNT(CASE WHEN eas.check_in_time IS NOT NULL THEN 1 END) as check_in_count,
-        COUNT(CASE WHEN eas.check_out_time IS NOT NULL THEN 1 END) as check_out_count,
-        SUM(CASE WHEN eas.check_in_status = 'present' OR eas.check_in_status = 'late' THEN 1 ELSE 0 END) as present_count,
-        SUM(CASE WHEN eas.check_in_status = 'late' THEN 1 ELSE 0 END) as late_count,
-        SUM(CASE WHEN eas.check_in_status IN ('excuse', 'excused') THEN 1 ELSE 0 END) as excuse_count,
-        ROUND(
-            (COUNT(CASE WHEN eas.check_in_time IS NOT NULL THEN 1 END) / COUNT(DISTINCT c.id)) * 100, 
-            1
-        ) as attendance_percentage
-    FROM events e
-    CROSS JOIN cadet_accounts c
-    LEFT JOIN event_attendance_summary eas ON e.id = eas.event_id AND c.id = eas.cadet_id
-    WHERE e.deleted_at IS NULL
-    AND c.is_archived = FALSE
-    AND c.status = 'approved'
-    AND e.event_date <= CURDATE()
-";
-
-$chart_params = [];
-
-if (!empty($filter_platoon)) {
-    $event_chart_query .= " AND c.platoon = :chart_platoon";
-    $chart_params['chart_platoon'] = $filter_platoon;
-}
-
-if (!empty($filter_company)) {
-    $event_chart_query .= " AND c.company = :chart_company";
-    $chart_params['chart_company'] = $filter_company;
-}
-
-if ($filter_cadet > 0) {
-    $event_chart_query .= " AND c.id = :chart_cadet_id";
-    $chart_params['chart_cadet_id'] = $filter_cadet;
-}
-
-$event_chart_query .= "
-    GROUP BY e.id, e.event_name, e.event_date
-    ORDER BY e.event_date DESC
-    LIMIT :limit
-";
-
-$chart_stmt = $pdo->prepare($event_chart_query);
-$chart_stmt->bindValue(':limit', $chart_events_count, PDO::PARAM_INT);
-
-foreach ($chart_params as $key => $value) {
-    $chart_stmt->bindValue(':' . $key, $value, is_int($value) ? PDO::PARAM_INT : PDO::PARAM_STR);
-}
-
-$chart_stmt->execute();
-$event_chart_data = $chart_stmt->fetchAll();
-
 // Stream full filtered dataset as CSV on demand (memory-safe for large exports)
 if ($is_csv_export) {
-    $export_query = $select_clause . $from_clause . $where_clause . " ORDER BY e.event_date DESC, c.last_name ASC, c.first_name ASC";
+    $export_query = $select_clause . $from_clause . $where_clause . $report_sort_order;
     $export_stmt = $pdo->prepare($export_query);
     $bindNamedParams($export_stmt, $params);
     $export_stmt->execute();
@@ -370,7 +886,7 @@ if ($is_csv_export) {
     fputcsv($output, [
         'Date',
         'Cadet Name',
-        'Username',
+        'Email Address',
         'Platoon',
         'Company',
         'Course',
@@ -380,8 +896,7 @@ if ($is_csv_export) {
         'End Time',
         'Check-in Time',
         'Check-out Time',
-        'Check-in Status',
-        'Check-out Status',
+        'Attendance Status',
         'Late Check-in',
         'Early Check-out',
         'Duration (minutes)',
@@ -389,20 +904,12 @@ if ($is_csv_export) {
     ]);
 
     while ($record = $export_stmt->fetch(PDO::FETCH_ASSOC)) {
-        $check_in_status = $record['status'] === 'excused' ? 'excuse' : ($record['status'] ?? 'absent');
-        if (!in_array($check_in_status, ['present', 'late', 'absent', 'excuse'], true)) {
-            $check_in_status = 'absent';
-        }
-
-        $check_out_status = $record['check_out_status'] === 'excused' ? 'excuse' : ($record['check_out_status'] ?? 'absent');
-        if (!in_array($check_out_status, ['present', 'late', 'absent', 'excuse'], true)) {
-            $check_out_status = 'absent';
-        }
+        $record = normalizeReportAttendanceRecord($record);
 
         fputcsv($output, [
             $record['event_date'] ? date('Y-m-d', strtotime($record['event_date'])) : '',
             ($record['last_name'] ?? '') . ', ' . ($record['first_name'] ?? ''),
-            $record['username'] ?? '',
+            $record['email'] ?? '',
             $record['platoon'] ?? '',
             $record['company'] ?? '',
             $record['course'] ?? '',
@@ -412,8 +919,7 @@ if ($is_csv_export) {
             $record['end_time'] ?? '',
             $record['check_in_time'] ?? '',
             $record['check_out_time'] ?? '',
-            ucfirst($check_in_status),
-            ucfirst($check_out_status),
+            $record['attendance_status_label'] ?? 'Absent',
             !empty($record['is_late_check_in']) ? 'Yes' : 'No',
             !empty($record['is_early_check_out']) ? 'Yes' : 'No',
             $record['total_duration_minutes'] ?? 0,
@@ -426,79 +932,60 @@ if ($is_csv_export) {
     fputcsv($output, ['Total Records', $summary_stats['total_records']]);
     fputcsv($output, ['Total Cadets', $summary_stats['total_cadets']]);
     fputcsv($output, ['Total Events', $summary_stats['total_events']]);
-    fputcsv($output, ['Check-in Present', $summary_stats['check_in_present_count']]);
-    fputcsv($output, ['Check-in Late', $summary_stats['check_in_late_count']]);
-    fputcsv($output, ['Check-in Absent', $summary_stats['check_in_absent_count']]);
-    fputcsv($output, ['Check-in Excused', $summary_stats['check_in_excuse_count']]);
-    fputcsv($output, ['Check-out Present', $summary_stats['check_out_present_count']]);
-    fputcsv($output, ['Check-out Late', $summary_stats['check_out_late_count']]);
-    fputcsv($output, ['Check-out Absent', $summary_stats['check_out_absent_count']]);
-    fputcsv($output, ['Check-out Excused', $summary_stats['check_out_excuse_count']]);
-    fputcsv($output, ['Check-in Attendance Rate', $summary_stats['check_in_attendance_rate'] . '%']);
-    fputcsv($output, ['Check-out Attendance Rate', $summary_stats['check_out_attendance_rate'] . '%']);
+    fputcsv($output, ['Present', $summary_stats['present_count']]);
+    fputcsv($output, ['Late', $summary_stats['late_count']]);
+    fputcsv($output, ['Absent', $summary_stats['absent_count']]);
+    fputcsv($output, ['Excused', $summary_stats['excuse_count']]);
+    fputcsv($output, ['Attendance Rate', $summary_stats['attendance_rate'] . '%']);
     fclose($output);
     exit;
 }
 
-// Get monthly trend data
-$monthly_trend_query = "
-    SELECT 
-        DATE_FORMAT(e.event_date, '%Y-%m') as month,
-        DATE_FORMAT(e.event_date, '%M %Y') as month_name,
-        COUNT(DISTINCT e.id) as event_count,
-        COUNT(DISTINCT c.id) as cadet_count,
-        COUNT(eas.id) as attendance_count,
-        SUM(CASE WHEN eas.check_in_status = 'present' THEN 1 ELSE 0 END) as present_count,
-        SUM(CASE WHEN eas.check_in_status = 'late' THEN 1 ELSE 0 END) as late_count,
-        SUM(CASE WHEN eas.check_in_status = 'absent' THEN 1 ELSE 0 END) as absent_count,
-        SUM(CASE WHEN eas.check_in_status IN ('excuse', 'excused') THEN 1 ELSE 0 END) as excuse_count,
-        ROUND((SUM(CASE WHEN eas.check_in_status IN ('present', 'late') THEN 1 ELSE 0 END) / 
-            (COUNT(DISTINCT c.id) * COUNT(DISTINCT e.id)) * 100), 2) as attendance_rate
-    FROM events e
-    CROSS JOIN cadet_accounts c
-    LEFT JOIN event_attendance_summary eas ON e.id = eas.event_id AND c.id = eas.cadet_id
-    WHERE e.deleted_at IS NULL
-    AND e.event_date BETWEEN :trend_date_from AND :trend_date_to
-    AND c.is_archived = FALSE
-    AND c.status = 'approved'
-";
-
-$monthly_trend_params = [
-    'trend_date_from' => $filter_date_from,
-    'trend_date_to' => $filter_date_to
+$report_document_params = [
+    'platoon' => $filter_platoon,
+    'company' => $filter_company,
+    'cadet_id' => $filter_cadet,
+    'event_id' => $filter_event,
+    'status' => $filter_status,
+    'search' => $filter_search
 ];
 
-if (!empty($filter_platoon)) {
-    $monthly_trend_query .= " AND c.platoon = :trend_platoon";
-    $monthly_trend_params['trend_platoon'] = $filter_platoon;
+$report_document_filters = [
+    'platoon' => $filter_platoon,
+    'company' => $filter_company,
+    'status' => $filter_status,
+    'search' => $filter_search,
+    'event_label' => $selected_event_label,
+    'cadet_label' => $selected_cadet_label
+];
+
+if ($is_print_view) {
+    $print_query = $select_clause . $from_clause . $where_clause . $report_sort_order;
+    $print_stmt = $pdo->prepare($print_query);
+    $bindNamedParams($print_stmt, $params);
+    $print_stmt->execute();
+    $print_records = array_map('normalizeReportAttendanceRecord', $print_stmt->fetchAll(PDO::FETCH_ASSOC));
+    $report_return_url = buildReportsUrl($report_document_params);
+    ?>
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>Attendance Report Print</title>
+        <link rel="stylesheet" href="../assets/css/print_styles.css">
+        <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+        <style>
+            <?php echo getReportsPrintDocumentStyles(); ?>
+        </style>
+    </head>
+    <body>
+        <?php echo renderReportsPrintDocumentHtml($print_records, $report_document_filters, true, $report_return_url); ?>
+    </body>
+    </html>
+    <?php
+    exit;
 }
-
-if (!empty($filter_company)) {
-    $monthly_trend_query .= " AND c.company = :trend_company";
-    $monthly_trend_params['trend_company'] = $filter_company;
-}
-
-if ($filter_cadet > 0) {
-    $monthly_trend_query .= " AND c.id = :trend_cadet_id";
-    $monthly_trend_params['trend_cadet_id'] = $filter_cadet;
-}
-
-if ($filter_event > 0) {
-    $monthly_trend_query .= " AND e.id = :trend_event_id";
-    $monthly_trend_params['trend_event_id'] = $filter_event;
-}
-
-$monthly_trend_query .= "
-    GROUP BY DATE_FORMAT(e.event_date, '%Y-%m')
-    ORDER BY month DESC
-    LIMIT 6
-";
-
-$monthly_trend = $pdo->prepare($monthly_trend_query);
-$bindNamedParams($monthly_trend, $monthly_trend_params);
-$monthly_trend->execute();
-$trend_data = $monthly_trend->fetchAll();
-
 
 ?>
 
@@ -511,7 +998,6 @@ $trend_data = $monthly_trend->fetchAll();
     <script src="https://cdn.tailwindcss.com"></script>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <style>
         body { 
             font-family: 'Inter', sans-serif; 
@@ -652,6 +1138,30 @@ $trend_data = $monthly_trend->fetchAll();
             overflow: hidden;
             box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);
         }
+
+        .reports-data-table {
+            width: 100%;
+            min-width: 1120px;
+            table-layout: fixed;
+            border-collapse: separate;
+            border-spacing: 0;
+        }
+
+        .reports-data-table th,
+        .reports-data-table td {
+            width: 12.5%;
+            padding: 1rem 1.25rem;
+            vertical-align: middle;
+        }
+
+        .reports-data-table td {
+            color: #111827;
+            word-break: break-word;
+        }
+
+        .reports-data-table .report-nowrap {
+            white-space: nowrap;
+        }
         
         .table-header {
             background: linear-gradient(135deg, #1a365d 0%, #2d3748 100%);
@@ -663,20 +1173,8 @@ $trend_data = $monthly_trend->fetchAll();
             background: #f9fafb;
         }
         
-        .chart-container {
-            position: relative;
-            height: 350px;
-            width: 100%;
-        }
-
-        .status-chart-container {
-            position: relative;
-            height: 250px;
-            width: 100%;
-        }
-        
         .main-content {
-            margin-left: 16rem;
+            margin-left: 18rem;
             transition: margin-left 0.3s ease;
         }
         
@@ -740,19 +1238,6 @@ $trend_data = $monthly_trend->fetchAll();
             width: 300px;
         }
         
-        .export-btn {
-            background: #10b981;
-            color: white;
-            padding: 8px 16px;
-            border-radius: 8px;
-            font-size: 14px;
-            transition: all 0.2s;
-        }
-        
-        .export-btn:hover {
-            background: #059669;
-        }
-
         .active-filters {
             background: #f0f9ff;
             border: 1px solid #bae6fd;
@@ -775,37 +1260,6 @@ $trend_data = $monthly_trend->fetchAll();
         .filter-tag i {
             color: #64748b;
         }
-
-        /* Chart card header with filter */
-        .chart-header {
-            display: flex;
-            flex-wrap: wrap;
-            align-items: center;
-            justify-content: space-between;
-            margin-bottom: 1rem;
-        }
-
-        .chart-filter-select {
-            border: 2px solid #e5e7eb;
-            border-radius: 20px;
-            padding: 8px 16px;
-            font-size: 13px;
-            font-weight: 500;
-            background-color: white;
-            cursor: pointer;
-            transition: all 0.2s;
-        }
-
-        .chart-filter-select:hover {
-            border-color: #3b82f6;
-        }
-
-        .chart-filter-select:focus {
-            outline: none;
-            border-color: #3b82f6;
-            box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.1);
-        }
-
         /* Tooltip styles */
         .chart-tooltip {
             background: rgba(0, 0, 0, 0.8);
@@ -940,24 +1394,10 @@ $trend_data = $monthly_trend->fetchAll();
     <div class="main-content min-h-screen transition-all duration-300" id="mainContent">
         <!-- Header -->
         <div class="bg-white border-b border-gray-200 px-8 py-6 no-print sticky-header">
-            <div class="flex items-center justify-between">
+            <div>
                 <div>
                     <h1 class="text-2xl font-bold text-gray-900">Attendance Reports</h1>
                     <p class="text-gray-600 mt-1">Comprehensive attendance analytics with detailed breakdown</p>
-                </div>
-                <div class="flex gap-3">
-                    <a href="<?php echo htmlspecialchars($export_url); ?>" class="export-btn flex items-center gap-2">
-                        <i class="fas fa-file-excel"></i>
-                        Export to Excel
-                    </a>
-                    <button onclick="exportToPDF()" class="btn-secondary flex items-center gap-2">
-                        <i class="fas fa-file-pdf"></i>
-                        Export PDF
-                    </button>
-                    <button onclick="window.print()" class="btn-secondary flex items-center gap-2">
-                        <i class="fas fa-print"></i>
-                        Print
-                    </button>
                 </div>
             </div>
             
@@ -1029,7 +1469,7 @@ $trend_data = $monthly_trend->fetchAll();
             <div class="filter-card no-print">
                 <h2 class="text-lg font-semibold text-gray-900 mb-4">Filter Reports</h2>
                 <form method="GET" action="" class="space-y-4">
-                    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+                    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                         <div>
                             <label class="block text-xs font-medium text-gray-600 mb-1">By Event</label>
                             <select name="event_id" class="filter-select">
@@ -1074,20 +1514,10 @@ $trend_data = $monthly_trend->fetchAll();
                                 <option value="">All Companies</option>
                                 <?php foreach ($companies as $c): ?>
                                     <option value="<?php echo htmlspecialchars($c); ?>" <?php echo $filter_company == $c ? 'selected' : ''; ?>>
-                                        <?php echo htmlspecialchars($c); ?> Company
+                                        <?php echo htmlspecialchars(formatReportCompanyLabel($c)); ?>
                                     </option>
                                 <?php endforeach; ?>
                             </select>
-                        </div>
-                        
-                        <div>
-                            <label class="block text-xs font-medium text-gray-600 mb-1">Date From</label>
-                            <input type="date" name="date_from" class="filter-date" value="<?php echo $filter_date_from; ?>">
-                        </div>
-                        
-                        <div>
-                            <label class="block text-xs font-medium text-gray-600 mb-1">Date To</label>
-                            <input type="date" name="date_to" class="filter-date" value="<?php echo $filter_date_to; ?>">
                         </div>
                         
                         <div>
@@ -1097,7 +1527,7 @@ $trend_data = $monthly_trend->fetchAll();
                                 <option value="present" <?php echo $filter_status == 'present' ? 'selected' : ''; ?>>Present</option>
                                 <option value="late" <?php echo $filter_status == 'late' ? 'selected' : ''; ?>>Late</option>
                                 <option value="absent" <?php echo $filter_status == 'absent' ? 'selected' : ''; ?>>Absent</option>
-                                <option value="excuse" <?php echo $filter_status == 'excuse' ? 'selected' : ''; ?>>Excuse</option>
+                                <option value="excuse" <?php echo $filter_status == 'excuse' ? 'selected' : ''; ?>>Excused</option>
                             </select>
                         </div>
                         
@@ -1113,7 +1543,11 @@ $trend_data = $monthly_trend->fetchAll();
                             <i class="fas fa-filter"></i>
                             Generate Report
                         </button>
-                        <a href="reports.php" class="btn-secondary flex items-center gap-2">
+                        <button type="submit" name="view" value="print" formtarget="_blank" class="btn-primary flex items-center gap-2">
+                            <i class="fas fa-print"></i>
+                            Print Report
+                        </button>
+                        <a href="reports.php" class="btn-primary flex items-center gap-2">
                             <i class="fas fa-redo"></i>
                             Reset All Filters
                         </a>
@@ -1121,159 +1555,38 @@ $trend_data = $monthly_trend->fetchAll();
                 </form>
             </div>
             
-            <!-- Summary Statistics Cards -->
-            <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 mb-8">
-                <div class="report-card animate-fade-in">
-                    <div class="flex items-center justify-between mb-2">
-                        <p class="text-sm text-gray-600">Total Records</p>
-                        <i class="fas fa-database text-blue-500 text-xl"></i>
-                    </div>
-                    <p class="text-3xl font-bold text-gray-900"><?php echo number_format($summary_stats['total_records']); ?></p>
-                    <p class="text-xs text-gray-500 mt-1">Attendance entries</p>
-                </div>
-                
-                <div class="report-card animate-fade-in" style="animation-delay: 0.1s;">
-                    <div class="flex items-center justify-between mb-2">
-                        <p class="text-sm text-gray-600">Cadets / Events</p>
-                        <i class="fas fa-users text-green-500 text-xl"></i>
-                    </div>
-                    <p class="text-3xl font-bold text-gray-900"><?php echo $summary_stats['total_cadets']; ?> / <?php echo $summary_stats['total_events']; ?></p>
-                    <p class="text-xs text-gray-500 mt-1">Active cadets & events</p>
-                </div>
-                
-                <div class="report-card animate-fade-in" style="animation-delay: 0.2s;">
-                    <div class="flex items-center justify-between mb-2">
-                        <p class="text-sm text-gray-600">Check-in Attendance Rate</p>
-                        <i class="fas fa-chart-line text-purple-500 text-xl"></i>
-                    </div>
-                    <p class="text-3xl font-bold text-gray-900"><?php echo $summary_stats['check_in_attendance_rate']; ?>%</p>
-                    <div class="progress-bar mt-2">
-                        <div class="progress-fill bg-green-500" style="width: <?php echo $summary_stats['check_in_attendance_rate']; ?>%"></div>
-                    </div>
-                </div>
-                
-                <div class="report-card animate-fade-in" style="animation-delay: 0.3s;">
-                    <div class="flex items-center justify-between mb-2">
-                        <p class="text-sm text-gray-600">Check-out Attendance Rate</p>
-                        <i class="fas fa-sign-out-alt text-yellow-500 text-xl"></i>
-                    </div>
-                    <p class="text-3xl font-bold text-gray-900"><?php echo $summary_stats['check_out_attendance_rate']; ?>%</p>
-                    <div class="progress-bar mt-2">
-                        <div class="progress-fill bg-yellow-500" style="width: <?php echo $summary_stats['check_out_attendance_rate']; ?>%"></div>
-                    </div>
-                </div>
-            </div>
-            
             <!-- Status Distribution Cards -->
-            <div class="mb-3">
-                <h4 class="text-sm font-semibold text-gray-700 mb-2">Check-in Status</h4>
-                <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
-                    <div class="bg-green-50 rounded-xl p-4 border-l-4 border-green-500">
-                        <p class="text-sm text-green-600 font-medium">Present</p>
-                        <p class="text-2xl font-bold text-green-700"><?php echo number_format($summary_stats['check_in_present_count']); ?></p>
-                        <p class="text-xs text-green-600 mt-1"><?php echo $total_expected > 0 ? round(($summary_stats['check_in_present_count'] / $total_expected) * 100, 1) : 0; ?>% of total</p>
-                    </div>
-                    
-                    <div class="bg-yellow-50 rounded-xl p-4 border-l-4 border-yellow-500">
-                        <p class="text-sm text-yellow-600 font-medium">Late</p>
-                        <p class="text-2xl font-bold text-yellow-700"><?php echo number_format($summary_stats['check_in_late_count']); ?></p>
-                        <p class="text-xs text-yellow-600 mt-1"><?php echo $total_expected > 0 ? round(($summary_stats['check_in_late_count'] / $total_expected) * 100, 1) : 0; ?>% of total</p>
-                    </div>
-                    
-                    <div class="bg-red-50 rounded-xl p-4 border-l-4 border-red-500">
-                        <p class="text-sm text-red-600 font-medium">Absent</p>
-                        <p class="text-2xl font-bold text-red-700"><?php echo number_format($summary_stats['check_in_absent_count']); ?></p>
-                        <p class="text-xs text-red-600 mt-1"><?php echo $total_expected > 0 ? round(($summary_stats['check_in_absent_count'] / $total_expected) * 100, 1) : 0; ?>% of total</p>
-                    </div>
-                    
-                    <div class="bg-blue-50 rounded-xl p-4 border-l-4 border-blue-500">
-                        <p class="text-sm text-blue-600 font-medium">Excused</p>
-                        <p class="text-2xl font-bold text-blue-700"><?php echo number_format($summary_stats['check_in_excuse_count']); ?></p>
-                        <p class="text-xs text-blue-600 mt-1"><?php echo $total_expected > 0 ? round(($summary_stats['check_in_excuse_count'] / $total_expected) * 100, 1) : 0; ?>% of total</p>
-                    </div>
-                </div>
-            </div>
-
             <div class="mb-8">
-                <h4 class="text-sm font-semibold text-gray-700 mb-2">Check-out Status</h4>
+                <h4 class="text-sm font-semibold text-gray-700 mb-2">Attendance Status</h4>
                 <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
                     <div class="bg-green-50 rounded-xl p-4 border-l-4 border-green-500">
                         <p class="text-sm text-green-600 font-medium">Present</p>
-                        <p class="text-2xl font-bold text-green-700"><?php echo number_format($summary_stats['check_out_present_count']); ?></p>
-                        <p class="text-xs text-green-600 mt-1"><?php echo $total_expected > 0 ? round(($summary_stats['check_out_present_count'] / $total_expected) * 100, 1) : 0; ?>% of total</p>
+                        <p class="text-2xl font-bold text-green-700"><?php echo number_format($summary_stats['present_count']); ?></p>
+                        <p class="text-xs text-green-600 mt-1"><?php echo $total_expected > 0 ? round(($summary_stats['present_count'] / $total_expected) * 100, 1) : 0; ?>% of total</p>
                     </div>
                     
                     <div class="bg-yellow-50 rounded-xl p-4 border-l-4 border-yellow-500">
                         <p class="text-sm text-yellow-600 font-medium">Late</p>
-                        <p class="text-2xl font-bold text-yellow-700"><?php echo number_format($summary_stats['check_out_late_count']); ?></p>
-                        <p class="text-xs text-yellow-600 mt-1"><?php echo $total_expected > 0 ? round(($summary_stats['check_out_late_count'] / $total_expected) * 100, 1) : 0; ?>% of total</p>
+                        <p class="text-2xl font-bold text-yellow-700"><?php echo number_format($summary_stats['late_count']); ?></p>
+                        <p class="text-xs text-yellow-600 mt-1"><?php echo $total_expected > 0 ? round(($summary_stats['late_count'] / $total_expected) * 100, 1) : 0; ?>% of total</p>
                     </div>
                     
                     <div class="bg-red-50 rounded-xl p-4 border-l-4 border-red-500">
                         <p class="text-sm text-red-600 font-medium">Absent</p>
-                        <p class="text-2xl font-bold text-red-700"><?php echo number_format($summary_stats['check_out_absent_count']); ?></p>
-                        <p class="text-xs text-red-600 mt-1"><?php echo $total_expected > 0 ? round(($summary_stats['check_out_absent_count'] / $total_expected) * 100, 1) : 0; ?>% of total</p>
+                        <p class="text-2xl font-bold text-red-700"><?php echo number_format($summary_stats['absent_count']); ?></p>
+                        <p class="text-xs text-red-600 mt-1"><?php echo $total_expected > 0 ? round(($summary_stats['absent_count'] / $total_expected) * 100, 1) : 0; ?>% of total</p>
                     </div>
                     
                     <div class="bg-blue-50 rounded-xl p-4 border-l-4 border-blue-500">
                         <p class="text-sm text-blue-600 font-medium">Excused</p>
-                        <p class="text-2xl font-bold text-blue-700"><?php echo number_format($summary_stats['check_out_excuse_count']); ?></p>
-                        <p class="text-xs text-blue-600 mt-1"><?php echo $total_expected > 0 ? round(($summary_stats['check_out_excuse_count'] / $total_expected) * 100, 1) : 0; ?>% of total</p>
+                        <p class="text-2xl font-bold text-blue-700"><?php echo number_format($summary_stats['excuse_count']); ?></p>
+                        <p class="text-xs text-blue-600 mt-1"><?php echo $total_expected > 0 ? round(($summary_stats['excuse_count'] / $total_expected) * 100, 1) : 0; ?>% of total</p>
                     </div>
                 </div>
             </div>
             
-            <!-- Charts Section -->
-            <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8 no-print">
-                <!-- Status Distribution Chart -->
-                <div class="report-card">
-                    <h3 class="text-lg font-semibold text-gray-900 mb-4">Attendance Status Distribution</h3>
-                    <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
-                        <div>
-                            <p class="text-sm font-medium text-gray-600 text-center mb-2">Check-in</p>
-                            <div class="status-chart-container">
-                                <canvas id="checkInStatusChart"></canvas>
-                            </div>
-                        </div>
-                        <div>
-                            <p class="text-sm font-medium text-gray-600 text-center mb-2">Check-out</p>
-                            <div class="status-chart-container">
-                                <canvas id="checkOutStatusChart"></canvas>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-                
-                <!-- Event Attendance Chart -->
-                <div class="report-card">
-                    <div class="chart-header">
-                        <h3 class="text-lg font-semibold text-gray-900">Event Attendance Overview</h3>
-                        <form method="GET" action="" class="flex items-center gap-2">
-                            <?php
-                            // Preserve all existing GET parameters except chart_events
-                            $preserved_params = $_GET;
-                            unset($preserved_params['chart_events']);
-                            foreach ($preserved_params as $key => $value) {
-                                if ($key !== 'chart_events' && $value !== '') {
-                                    echo '<input type="hidden" name="' . htmlspecialchars($key) . '" value="' . htmlspecialchars($value) . '">';
-                                }
-                            }
-                            ?>
-                            <select name="chart_events" class="chart-filter-select" onchange="this.form.submit()">
-                                <option value="1" <?php echo $chart_events_count == 1 ? 'selected' : ''; ?>>Last 1 Event</option>
-                                <option value="3" <?php echo $chart_events_count == 3 ? 'selected' : ''; ?>>Last 3 Events</option>
-                                <option value="5" <?php echo $chart_events_count == 5 ? 'selected' : ''; ?>>Last 5 Events</option>
-                            </select>
-                        </form>
-                    </div>
-                    <div class="chart-container">
-                        <canvas id="eventChart"></canvas>
-                    </div>
-                </div>
-            </div>
-
             <!-- Detailed Attendance Table with Integrated Per Page Selector -->
-            <div class="mb-8">
+            <div class="mb-8" id="reportTableSection">
                 <div class="table-controls">
                     <div class="per-page-selector">
                         <span><i class="fas fa-table mr-2 text-blue-500"></i>Rows per page:</span>
@@ -1296,7 +1609,7 @@ $trend_data = $monthly_trend->fetchAll();
                         <?php if ($total_pages > 1): ?>
                         <div class="quick-jump">
                             <input type="number" id="quickJumpInput" class="quick-jump-input" min="1" max="<?php echo $total_pages; ?>" placeholder="Page">
-                            <button onclick="quickJump()" class="quick-jump-btn">
+                            <button type="button" onclick="quickJump()" class="quick-jump-btn">
                                 <i class="fas fa-arrow-right"></i>
                             </button>
                         </div>
@@ -1306,7 +1619,17 @@ $trend_data = $monthly_trend->fetchAll();
                 
                 <div class="table-container">
                     <div class="overflow-x-auto">
-                        <table class="w-full">
+                        <table class="w-full reports-data-table">
+                            <colgroup>
+                                <col style="width: 12.5%;">
+                                <col style="width: 12.5%;">
+                                <col style="width: 12.5%;">
+                                <col style="width: 12.5%;">
+                                <col style="width: 12.5%;">
+                                <col style="width: 12.5%;">
+                                <col style="width: 12.5%;">
+                                <col style="width: 12.5%;">
+                            </colgroup>
                             <thead class="bg-gray-50">
                                 <tr>
                                     <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Cadet Name</th>
@@ -1314,9 +1637,9 @@ $trend_data = $monthly_trend->fetchAll();
                                     <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Date</th>
                                     <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Company</th>
                                     <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Platoon</th>
-                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Check-in</th>
-                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Check-out</th>
-                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Remarks</th>
+                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Check-in Time</th>
+                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Check-out Time</th>
+                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Status</th>
                                 </tr>
                             </thead>
                             <tbody class="divide-y divide-gray-200">
@@ -1339,74 +1662,25 @@ $trend_data = $monthly_trend->fetchAll();
                                                 <div class="font-medium text-gray-900">
                                                     <?php echo htmlspecialchars($record['last_name'] . ', ' . $record['first_name']); ?>
                                                 </div>
-                                                <div class="text-xs text-gray-500"><?php echo htmlspecialchars($record['username']); ?></div>
                                             </td>
                                             <td class="px-6 py-4">
                                                 <div class="font-medium text-gray-900"><?php echo htmlspecialchars($record['event_name']); ?></div>
-                                                <div class="text-xs text-gray-500"><?php echo htmlspecialchars($record['location'] ?: '—'); ?></div>
                                             </td>
                                             <td class="px-6 py-4 whitespace-nowrap">
                                                 <?php echo date('M j, Y', strtotime($record['event_date'])); ?>
                                             </td>
-                                            <td class="px-6 py-4"><?php echo htmlspecialchars($record['company'] ?: '—'); ?></td>
-                                            <td class="px-6 py-4"><?php echo htmlspecialchars($record['platoon'] ?: '—'); ?></td>
-                                            <td class="px-6 py-4">
-                                                <div class="whitespace-nowrap">
-                                                    <?php echo $record['check_in_time'] ? date('g:i A', strtotime($record['check_in_time'])) : '&mdash;'; ?>
-                                                    <?php if ($record['is_late_check_in']): ?>
-                                                        <span class="ml-1 text-xs text-yellow-600" title="Late check-in">
-                                                            <i class="fas fa-exclamation-triangle"></i>
-                                                        </span>
-                                                    <?php endif; ?>
-                                                </div>
-                                                <?php
-                                                $check_in_key = $record['status'] === 'excused' ? 'excuse' : $record['status'];
-                                                $check_in_key = in_array($check_in_key, ['present', 'late', 'absent', 'excuse'], true) ? $check_in_key : 'absent';
-                                                $check_in_label = $check_in_key === 'excuse' ? 'Excused' : ucfirst($check_in_key);
-                                                $check_in_icon = [
-                                                    'present' => 'fa-check-circle',
-                                                    'late' => 'fa-clock',
-                                                    'absent' => 'fa-times-circle',
-                                                    'excuse' => 'fa-file-excel'
-                                                ][$check_in_key];
-                                                ?>
-                                                <div class="mt-1">
-                                                    <span class="status-badge status-<?php echo $check_in_key; ?>">
-                                                        <i class="fas <?php echo $check_in_icon; ?>"></i>
-                                                        <?php echo $check_in_label; ?>
-                                                    </span>
-                                                </div>
+                                            <td class="px-6 py-4"><?php echo htmlspecialchars($record['company'] ?: 'Ã¢â‚¬â€'); ?></td>
+                                            <td class="px-6 py-4"><?php echo htmlspecialchars($record['platoon'] ?: 'Ã¢â‚¬â€'); ?></td>
+                                            <td class="px-6 py-4 whitespace-nowrap">
+                                                <?php echo htmlspecialchars($record['check_in_display'] ?? ''); ?>
+                                            </td>
+                                            <td class="px-6 py-4 whitespace-nowrap">
+                                                <?php echo htmlspecialchars($record['check_out_display'] ?? ''); ?>
                                             </td>
                                             <td class="px-6 py-4">
-                                                <div class="whitespace-nowrap">
-                                                    <?php echo $record['check_out_time'] ? date('g:i A', strtotime($record['check_out_time'])) : '&mdash;'; ?>
-                                                    <?php if ($record['is_early_check_out']): ?>
-                                                        <span class="ml-1 text-xs text-orange-600" title="Early check-out">
-                                                            <i class="fas fa-clock"></i>
-                                                        </span>
-                                                    <?php endif; ?>
-                                                </div>
-                                                <?php
-                                                $check_out_raw = $record['check_out_status'] ?? 'absent';
-                                                $check_out_key = $check_out_raw === 'excused' ? 'excuse' : $check_out_raw;
-                                                $check_out_key = in_array($check_out_key, ['present', 'late', 'absent', 'excuse'], true) ? $check_out_key : 'absent';
-                                                $check_out_label = $check_out_key === 'excuse' ? 'Excused' : ucfirst($check_out_key);
-                                                $check_out_icon = [
-                                                    'present' => 'fa-check-circle',
-                                                    'late' => 'fa-clock',
-                                                    'absent' => 'fa-times-circle',
-                                                    'excuse' => 'fa-file-excel'
-                                                ][$check_out_key];
-                                                ?>
-                                                <div class="mt-1">
-                                                    <span class="status-badge status-<?php echo $check_out_key; ?>">
-                                                        <i class="fas <?php echo $check_out_icon; ?>"></i>
-                                                        <?php echo $check_out_label; ?>
-                                                    </span>
-                                                </div>
-                                            </td>
-                                            <td class="px-6 py-4 max-w-xs truncate">
-                                                <?php echo htmlspecialchars($record['remarks'] ?: '—'); ?>
+                                                <span class="status-badge <?php echo htmlspecialchars($record['attendance_status_class']); ?>">
+                                                    <?php echo htmlspecialchars($record['attendance_status_label']); ?>
+                                                </span>
                                             </td>
                                         </tr>
                                     <?php endforeach; ?>
@@ -1488,7 +1762,7 @@ $trend_data = $monthly_trend->fetchAll();
             }
         }
         
-        // Initialize charts
+        // Initialize page behaviors
         document.addEventListener('DOMContentLoaded', function() {
             updateMainContentMargin();
             
@@ -1505,258 +1779,125 @@ $trend_data = $monthly_trend->fetchAll();
                 observer.observe(sidebar, { attributes: true });
             }
             
-            // Status Distribution Chart
-            const statusLabels = ['Present', 'Late', 'Absent', 'Excuse'];
-            const statusColors = ['#10b981', '#f59e0b', '#ef4444', '#3b82f6'];
-
-            function initStatusDonutChart(canvasId, values) {
-                const canvas = document.getElementById(canvasId);
-                if (!canvas) return;
-
-                const ctx = canvas.getContext('2d');
-                new Chart(ctx, {
-                    type: 'doughnut',
-                    data: {
-                        labels: statusLabels,
-                        datasets: [{
-                            data: values,
-                            backgroundColor: statusColors,
-                            borderWidth: 0
-                        }]
-                    },
-                    options: {
-                        responsive: true,
-                        maintainAspectRatio: false,
-                        plugins: {
-                            legend: {
-                                position: 'bottom',
-                                labels: {
-                                    usePointStyle: true,
-                                    padding: 16
-                                }
-                            },
-                            tooltip: {
-                                callbacks: {
-                                    label: function(context) {
-                                        const label = context.label || '';
-                                        const value = context.raw || 0;
-                                        const total = context.dataset.data.reduce((a, b) => a + b, 0);
-                                        const percentage = total > 0 ? ((value / total) * 100).toFixed(1) : 0;
-                                        return `${label}: ${value} (${percentage}%)`;
-                                    }
-                                }
-                            }
-                        },
-                        cutout: '62%'
-                    }
-                });
-            }
-
-            initStatusDonutChart('checkInStatusChart', [
-                <?php echo $summary_stats['check_in_present_count']; ?>,
-                <?php echo $summary_stats['check_in_late_count']; ?>,
-                <?php echo $summary_stats['check_in_absent_count']; ?>,
-                <?php echo $summary_stats['check_in_excuse_count']; ?>
-            ]);
-
-            initStatusDonutChart('checkOutStatusChart', [
-                <?php echo $summary_stats['check_out_present_count']; ?>,
-                <?php echo $summary_stats['check_out_late_count']; ?>,
-                <?php echo $summary_stats['check_out_absent_count']; ?>,
-                <?php echo $summary_stats['check_out_excuse_count']; ?>
-            ]);
-            
-            // Event Attendance Chart
-            const eventCtx = document.getElementById('eventChart').getContext('2d');
-            
-            // Prepare data from PHP
-            const eventLabels = [
-                <?php foreach (array_reverse($event_chart_data) as $event): ?>
-                    '<?php echo addslashes($event['event_name']); ?> (<?php echo $event['formatted_date']; ?>)',
-                <?php endforeach; ?>
-            ];
-            
-            const checkInData = [
-                <?php foreach (array_reverse($event_chart_data) as $event): ?>
-                    <?php echo $event['check_in_count'] ?? 0; ?>,
-                <?php endforeach; ?>
-            ];
-            
-            const checkOutData = [
-                <?php foreach (array_reverse($event_chart_data) as $event): ?>
-                    <?php echo $event['check_out_count'] ?? 0; ?>,
-                <?php endforeach; ?>
-            ];
-            
-            const totalCadetsData = [
-                <?php foreach (array_reverse($event_chart_data) as $event): ?>
-                    <?php echo $event['total_cadets'] ?? 0; ?>,
-                <?php endforeach; ?>
-            ];
-            
-            const attendancePercentageData = [
-                <?php foreach (array_reverse($event_chart_data) as $event): ?>
-                    <?php echo $event['attendance_percentage'] ?? 0; ?>,
-                <?php endforeach; ?>
-            ];
-            
-            new Chart(eventCtx, {
-                type: 'bar',
-                data: {
-                    labels: eventLabels,
-                    datasets: [
-                        {
-                            label: 'Check-ins',
-                            data: checkInData,
-                            backgroundColor: 'rgba(16, 185, 129, 0.8)',
-                            borderColor: '#10b981',
-                            borderWidth: 1,
-                            borderRadius: 6,
-                            barPercentage: 0.7,
-                            categoryPercentage: 0.8
-                        },
-                        {
-                            label: 'Check-outs',
-                            data: checkOutData,
-                            backgroundColor: 'rgba(245, 158, 11, 0.8)',
-                            borderColor: '#f59e0b',
-                            borderWidth: 1,
-                            borderRadius: 6,
-                            barPercentage: 0.7,
-                            categoryPercentage: 0.8
-                        },
-                        {
-                            label: 'Attendance %',
-                            data: attendancePercentageData,
-                            type: 'line',
-                            borderColor: '#8b5cf6',
-                            backgroundColor: 'transparent',
-                            borderWidth: 3,
-                            pointBackgroundColor: '#8b5cf6',
-                            pointBorderColor: 'white',
-                            pointBorderWidth: 2,
-                            pointRadius: 5,
-                            pointHoverRadius: 7,
-                            tension: 0.3,
-                            yAxisID: 'y1'
-                        }
-                    ]
-                },
-                options: {
-                    responsive: true,
-                    maintainAspectRatio: false,
-                    plugins: {
-                        legend: {
-                            position: 'top',
-                            labels: {
-                                usePointStyle: true,
-                                padding: 20,
-                                font: {
-                                    size: 12
-                                }
-                            }
-                        },
-                        tooltip: {
-                            mode: 'index',
-                            intersect: false,
-                            backgroundColor: 'rgba(0, 0, 0, 0.8)',
-                            titleColor: '#f3f4f6',
-                            bodyColor: '#e5e7eb',
-                            borderColor: '#374151',
-                            borderWidth: 1,
-                            padding: 10,
-                            callbacks: {
-                                label: function(context) {
-                                    let label = context.dataset.label || '';
-                                    let value = context.raw || 0;
-                                    if (context.dataset.label === 'Attendance %') {
-                                        return `${label}: ${value}%`;
-                                    }
-                                    if (context.dataset.label === 'Check-ins' || context.dataset.label === 'Check-outs') {
-                                        const totalCadets = totalCadetsData[context.dataIndex];
-                                        const percentage = totalCadets > 0 ? ((value / totalCadets) * 100).toFixed(1) : 0;
-                                        return `${label}: ${value} (${percentage}% of cadets)`;
-                                    }
-                                    return `${label}: ${value}`;
-                                }
-                            }
-                        }
-                    },
-                    scales: {
-                        y: {
-                            beginAtZero: true,
-                            grid: {
-                                color: 'rgba(0, 0, 0, 0.05)',
-                                drawBorder: false
-                            },
-                            title: {
-                                display: true,
-                                text: 'Number of Cadets',
-                                color: '#6b7280',
-                                font: {
-                                    size: 11,
-                                    weight: '500'
-                                }
-                            }
-                        },
-                        y1: {
-                            beginAtZero: true,
-                            max: 100,
-                            position: 'right',
-                            grid: {
-                                drawOnChartArea: false
-                            },
-                            title: {
-                                display: true,
-                                text: 'Attendance Rate (%)',
-                                color: '#6b7280',
-                                font: {
-                                    size: 11,
-                                    weight: '500'
-                                }
-                            }
-                        },
-                        x: {
-                            grid: {
-                                display: false
-                            },
-                            ticks: {
-                                maxRotation: 45,
-                                minRotation: 45,
-                                font: {
-                                    size: 11
-                                }
-                            }
-                        }
-                    }
-                }
-            });
         });
         
-        // Export functions
-        function exportToPDF() {
-            window.print();
+        let reportTableRequestController = null;
+
+        function setReportTableLoading(isLoading) {
+            const section = document.getElementById('reportTableSection');
+            if (!section) {
+                return;
+            }
+
+            section.style.opacity = isLoading ? '0.6' : '1';
+            section.style.pointerEvents = isLoading ? 'none' : '';
+            section.setAttribute('aria-busy', isLoading ? 'true' : 'false');
         }
-        
+
+        async function loadReportTable(url, pushState = true) {
+            const currentSection = document.getElementById('reportTableSection');
+            const targetUrl = new URL(url, window.location.href);
+
+            if (!currentSection) {
+                window.location.href = targetUrl.toString();
+                return;
+            }
+
+            if (reportTableRequestController) {
+                reportTableRequestController.abort();
+            }
+
+            const controller = new AbortController();
+            reportTableRequestController = controller;
+            setReportTableLoading(true);
+
+            try {
+                const response = await fetch(targetUrl.toString(), {
+                    headers: {
+                        'X-Requested-With': 'XMLHttpRequest'
+                    },
+                    signal: controller.signal
+                });
+
+                if (!response.ok) {
+                    throw new Error('Failed to load the requested page.');
+                }
+
+                const html = await response.text();
+                const parsedDocument = new DOMParser().parseFromString(html, 'text/html');
+                const nextSection = parsedDocument.getElementById('reportTableSection');
+
+                if (!nextSection) {
+                    window.location.href = targetUrl.toString();
+                    return;
+                }
+
+                currentSection.replaceWith(nextSection);
+
+                if (pushState) {
+                    window.history.pushState({ reportTable: true }, '', targetUrl.toString());
+                }
+            } catch (error) {
+                if (error.name !== 'AbortError') {
+                    window.location.href = targetUrl.toString();
+                }
+            } finally {
+                if (reportTableRequestController === controller) {
+                    reportTableRequestController = null;
+                    setReportTableLoading(false);
+                }
+            }
+        }
+
+        document.addEventListener('click', function(e) {
+            const link = e.target.closest('#reportTableSection a.page-size-btn[href], #reportTableSection a.btn-table[href]');
+
+            if (!link || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+                return;
+            }
+
+            const targetUrl = new URL(link.href, window.location.href);
+            if (targetUrl.pathname !== window.location.pathname) {
+                return;
+            }
+
+            e.preventDefault();
+            loadReportTable(targetUrl.toString());
+        });
+
+        window.addEventListener('popstate', function() {
+            if (document.getElementById('reportTableSection')) {
+                loadReportTable(window.location.href, false);
+            }
+        });
+
         // Quick jump function
         function quickJump() {
             const input = document.getElementById('quickJumpInput');
-            const page = parseInt(input.value);
-            const maxPage = <?php echo $total_pages; ?>;
-            
+            if (!input) {
+                return;
+            }
+
+            const page = parseInt(input.value, 10);
+            const maxPage = parseInt(input.max, 10) || 1;
+
             if (page && page >= 1 && page <= maxPage) {
                 const urlParams = new URLSearchParams(window.location.search);
+                const currentPerPage = urlParams.get('per_page') || '<?php echo $per_page; ?>';
+
                 urlParams.set('page', page);
-                urlParams.set('per_page', <?php echo $per_page; ?>);
-                window.location.href = '?' + urlParams.toString();
+                urlParams.set('per_page', currentPerPage);
+
+                loadReportTable('?' + urlParams.toString());
             } else {
                 alert('Please enter a valid page number between 1 and ' + maxPage);
+                input.focus();
             }
         }
-        
-        // Enter key for quick jump
-        document.getElementById('quickJumpInput')?.addEventListener('keypress', function(e) {
-            if (e.key === 'Enter') {
+
+        document.addEventListener('keydown', function(e) {
+            if (e.key === 'Enter' && e.target.id === 'quickJumpInput') {
+                e.preventDefault();
                 quickJump();
             }
         });

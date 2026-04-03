@@ -9,6 +9,9 @@ define('DB_USER', 'root');
 define('DB_PASS', '');
 define('DB_CHARSET', 'utf8mb4');
 
+// Keep API-generated attendance timestamps in Manila time.
+date_default_timezone_set('Asia/Manila');
+
 // Create global PDO connection variable
 $pdo = null;
 // Create global MySQLi connection variable (for backward compatibility)
@@ -27,6 +30,7 @@ try {
     
     // Create global $pdo variable
     $pdo = new PDO($dsn, DB_USER, DB_PASS, $options);
+    $pdo->exec("SET time_zone = '+08:00'");
     
     // Also create MySQLi connection for compatibility with existing code
     $hostParts = explode(':', DB_HOST);
@@ -40,6 +44,7 @@ try {
         $conn = null;
     } else {
         $conn->set_charset(DB_CHARSET);
+        $conn->query("SET time_zone = '+08:00'");
     }
     
 } catch (PDOException $e) {
@@ -58,6 +63,7 @@ try {
             $conn = null;
         } else {
             $conn->set_charset(DB_CHARSET);
+            $conn->query("SET time_zone = '+08:00'");
         }
     } catch (Exception $ex) {
         error_log("Fallback MySQLi Connection Error: " . $ex->getMessage());
@@ -84,6 +90,7 @@ function getDBConnection() {
             ];
             
             $pdo = new PDO($dsn, DB_USER, DB_PASS, $options);
+            $pdo->exec("SET time_zone = '+08:00'");
             return $pdo;
             
         } catch (PDOException $e) {
@@ -116,6 +123,7 @@ function getMysqliConnection() {
             }
             
             $conn->set_charset(DB_CHARSET);
+            $conn->query("SET time_zone = '+08:00'");
             return $conn;
             
         } catch (Exception $e) {
@@ -155,6 +163,7 @@ function getMysqliConnectionLegacy() {
         }
         
         $mysqli->set_charset(DB_CHARSET);
+        $mysqli->query("SET time_zone = '+08:00'");
         return $mysqli;
         
     } catch (Exception $e) {

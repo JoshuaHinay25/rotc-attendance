@@ -211,6 +211,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new Exception("Excuse request not found");
             }
             
+            // Check if excuse is already approved - prevent editing
+            if ($excuse['status'] === 'approved') {
+                $_SESSION['error'] = "Cannot modify an approved excuse request. Approved excuses are locked and cannot be changed.";
+                header('Location: excuse_management.php');
+                exit();
+            }
+            
             // Start transaction
             $pdo->beginTransaction();
             
@@ -222,7 +229,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 remarks = CONCAT(IFNULL(remarks, ''), ?) 
                 WHERE id = ?");
             
-            $admin_remarks = $remarks ? " | Admin remarks: " . $remarks : "";
+            $existing_remarks = trim((string)($excuse['remarks'] ?? ''));
+            $admin_remarks = $remarks
+                ? ($existing_remarks !== '' ? ' | ' : '') . $remarks
+                : '';
             
             if (!$stmt->execute([$status, $_SESSION['admin_id'], $admin_remarks, $excuse_id])) {
                 throw new Exception("Failed to update excuse status");
@@ -621,14 +631,7 @@ try {
     $archived_count = 0;
 }
 
-// Get courses and platoons for filters
-$courses = [];
-try {
-    $courses = $pdo->query("SELECT DISTINCT course FROM cadet_accounts WHERE course IS NOT NULL ORDER BY course")->fetchAll();
-} catch (Exception $e) {
-    $courses = [];
-}
-
+// Get platoons for filters
 $platoons = [];
 try {
     $platoons = $pdo->query("SELECT DISTINCT platoon FROM cadet_accounts WHERE platoon IS NOT NULL ORDER BY platoon")->fetchAll();
@@ -641,14 +644,6 @@ try {
     $companies = $pdo->query("SELECT DISTINCT company FROM cadet_accounts WHERE company IS NOT NULL ORDER BY company")->fetchAll();
 } catch (Exception $e) {
     $companies = [];
-}
-
-// Get events for filter
-$events = [];
-try {
-    $events = $pdo->query("SELECT id, event_name, event_date FROM events WHERE status != 'cancelled' ORDER BY event_date DESC")->fetchAll();
-} catch (Exception $e) {
-    $events = [];
 }
 
 // Determine if showing archived
@@ -1131,92 +1126,94 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
             gap: 8px;
             margin-bottom: 16px;
         }
+
+        .modal-overlay {
+            background: rgba(0, 0, 0, 0.5);
+            backdrop-filter: blur(4px);
+        }
     </style>
 </head>
 <body class="bg-gray-50">
     <?php include 'dashboard_header.php'; ?>
     
     <!-- Toast Container -->
-    <div id="toastContainer" class="fixed top-4 right-4 z-9999 space-y-2"></div>
+    <div id="toastContainer" class="fixed top-4 right-4 z-50 space-y-2"></div>
     
-    <div class="main-content ml-64 min-h-screen transition-all duration-300">
+    <div class="main-content ml-72 min-h-screen transition-all duration-300">
         <!-- Hero Header -->
-        <div class="bg-[#213656] px-8 py-8 mb-8">
-            <div class="flex items-center justify-between">
+        <div class="relative overflow-hidden rounded-[28px] border border-slate-200 bg-gradient-to-br from-white via-slate-50 to-gray-100 px-8 py-8 mb-8 shadow-sm">
+            <div class="absolute -top-12 right-10 h-32 w-32 rounded-full bg-slate-200/70 blur-3xl"></div>
+            <div class="absolute bottom-0 left-0 h-24 w-24 rounded-full bg-blue-100/50 blur-2xl"></div>
+
+            <div class="relative flex items-center">
                 <div class="flex items-center gap-4">
-                    <div class="w-16 h-16 rounded-2xl bg-white/10 backdrop-blur-lg flex items-center justify-center border border-white/20">
-                        <i class="fas fa-file-signature text-3xl text-white"></i>
+                    <div class="w-16 h-16 rounded-2xl bg-white border border-slate-200 shadow-sm flex items-center justify-center">
+                        <i class="fas fa-file-signature text-3xl text-[#1e3a5f]"></i>
                     </div>
                     <div>
-                        <h1 class="text-3xl header-font font-bold text-white flex items-center gap-3">
+                        <h1 class="text-3xl header-font font-bold text-gray-900 flex items-center gap-3">
                         Excuse Management
                         </h1>
-                        <p class="text-blue-100 mt-1 flex items-center gap-2">
-                            <i class="fas fa-shield-alt"></i>
+                        <p class="text-gray-600 mt-1 flex items-center gap-2">
+                            <i class="fas fa-shield-alt text-[#1e3a5f]"></i>
                             Review, approve, deny, and manage excuse requests from cadets
                         </p>
-                    </div>
-                </div>
-                <div class="flex gap-3">
-                    <div class="bg-white/10 backdrop-blur-lg rounded-lg px-4 py-2 border border-white/20">
-                        <span class="text-white text-sm">Today's Date</span>
-                        <p class="text-white font-semibold text-lg"><?php echo date('F d, Y'); ?></p>
                     </div>
                 </div>
             </div>
             
             <!-- Quick Stats -->
-            <div class="grid grid-cols-1 md:grid-cols-4 gap-6 mt-8">
-                <div class="bg-white/10 backdrop-blur-lg rounded-xl p-5 border border-white/20">
+            <div class="relative grid grid-cols-1 md:grid-cols-4 gap-6 mt-8">
+                <div class="rounded-2xl border border-slate-200 bg-white/90 p-5 shadow-sm">
                     <div class="flex items-center justify-between">
                         <div>
-                            <p class="text-blue-100 text-sm">Pending Review</p>
-                            <p class="text-white text-2xl font-bold mt-1"><?php echo $total_pending; ?></p>
+                            <p class="text-gray-500 text-sm">Pending Review</p>
+                            <p class="text-gray-900 text-2xl font-bold mt-1"><?php echo $total_pending; ?></p>
                         </div>
-                        <div class="w-12 h-12 rounded-full bg-yellow-400/20 flex items-center justify-center">
-                            <i class="fas fa-clock text-yellow-300 text-xl"></i>
+                        <div class="w-12 h-12 rounded-full bg-yellow-100 flex items-center justify-center">
+                            <i class="fas fa-clock text-yellow-600 text-xl"></i>
                         </div>
                     </div>
-                    <span class="text-xs text-blue-200 mt-2 block">Awaiting your action</span>
+                    <span class="text-xs text-gray-500 mt-2 block">Awaiting your action</span>
                 </div>
                 
-                <div class="bg-white/10 backdrop-blur-lg rounded-xl p-5 border border-white/20">
+                <div class="rounded-2xl border border-slate-200 bg-white/90 p-5 shadow-sm">
                     <div class="flex items-center justify-between">
                         <div>
-                            <p class="text-blue-100 text-sm">Approved Today</p>
-                            <p class="text-white text-2xl font-bold mt-1"><?php echo $approved_today; ?></p>
+                            <p class="text-gray-500 text-sm">Approved Today</p>
+                            <p class="text-gray-900 text-2xl font-bold mt-1"><?php echo $approved_today; ?></p>
                         </div>
-                        <div class="w-12 h-12 rounded-full bg-green-400/20 flex items-center justify-center">
-                            <i class="fas fa-check-circle text-green-300 text-xl"></i>
+                        <div class="w-12 h-12 rounded-full bg-green-100 flex items-center justify-center">
+                            <i class="fas fa-check-circle text-green-600 text-xl"></i>
                         </div>
                     </div>
-                    <span class="text-xs text-blue-200 mt-2 block">+<?php echo $approved_today; ?> since midnight</span>
+                    <span class="text-xs text-gray-500 mt-2 block">+<?php echo $approved_today; ?> since midnight</span>
                 </div>
                 
-                <div class="bg-white/10 backdrop-blur-lg rounded-xl p-5 border border-white/20">
+                <div class="rounded-2xl border border-slate-200 bg-white/90 p-5 shadow-sm">
                     <div class="flex items-center justify-between">
                         <div>
-                            <p class="text-blue-100 text-sm">Total Excuses</p>
-                            <p class="text-white text-2xl font-bold mt-1"><?php echo $total_excuses; ?></p>
+                            <p class="text-gray-500 text-sm">Total Excuses</p>
+                            <p class="text-gray-900 text-2xl font-bold mt-1"><?php echo $total_excuses; ?></p>
                         </div>
-                        <div class="w-12 h-12 rounded-full bg-blue-400/20 flex items-center justify-center">
-                            <i class="fas fa-file-alt text-blue-300 text-xl"></i>
+                        <div class="w-12 h-12 rounded-full bg-blue-100 flex items-center justify-center">
+                            <i class="fas fa-file-alt text-blue-600 text-xl"></i>
                         </div>
                     </div>
-                    <span class="text-xs text-blue-200 mt-2 block">Active records</span>
+                    <span class="text-xs text-gray-500 mt-2 block">Active records</span>
                 </div>
                 
-                <div class="bg-white/10 backdrop-blur-lg rounded-xl p-5 border border-white/20">
+                <div class="rounded-2xl border border-slate-200 bg-white/90 p-5 shadow-sm">
                     <div class="flex items-center justify-between">
                         <div>
-                            <p class="text-blue-100 text-sm">In Trash</p>
-                            <p class="text-white text-2xl font-bold mt-1"><?php echo $archived_count; ?></p>
+                            <p class="text-gray-500 text-sm">In Trash</p>
+                            <p class="text-gray-900 text-2xl font-bold mt-1"><?php echo $archived_count; ?></p>
                         </div>
-                        <div class="w-12 h-12 rounded-full bg-gray-400/20 flex items-center justify-center">
-                            <i class="fas fa-trash-alt text-gray-300 text-xl"></i>
+                        <div class="w-12 h-12 rounded-full bg-gray-100 flex items-center justify-center">
+                            <i class="fas fa-trash-alt text-gray-600 text-xl"></i>
                         </div>
                     </div>
-                    <span class="text-xs text-blue-200 mt-2 block">Archived records</span>
+                    <span class="text-xs text-gray-500 mt-2 block">Archived records</span>
                 </div>
             </div>
         </div>
@@ -1258,11 +1255,11 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
             <div class="mb-4 flex justify-end">
                 <div class="bg-white rounded-lg shadow-sm border border-gray-200 p-1 flex gap-1">
                     <a href="excuse_management.php<?php echo isset($_GET['show_archived']) ? '?' . http_build_query(array_diff_key($_GET, ['show_archived' => ''])) : ''; ?>" 
-                       class="px-4 py-2 rounded-md text-sm font-medium transition-all <?php echo !$show_archived ? 'bg-[#1e3a5f] text-white' : 'text-gray-600 hover:bg-gray-100'; ?>">
+                       class="px-4 py-2 rounded-md text-sm font-medium transition-all <?php echo !$show_archived ? 'bg-[#2563eb] text-white shadow-sm' : 'text-gray-600 hover:bg-blue-50 hover:text-[#2563eb]'; ?>">
                         <i class="fas fa-list mr-2"></i>Active Excuses
                     </a>
                     <a href="excuse_management.php?show_archived=1<?php echo isset($_GET) && !empty($_GET) ? '&' . http_build_query(array_diff_key($_GET, ['show_archived' => ''])) : ''; ?>" 
-                       class="px-4 py-2 rounded-md text-sm font-medium transition-all <?php echo $show_archived ? 'bg-[#1e3a5f] text-white' : 'text-gray-600 hover:bg-gray-100'; ?>">
+                       class="px-4 py-2 rounded-md text-sm font-medium transition-all <?php echo $show_archived ? 'bg-[#2563eb] text-white shadow-sm' : 'text-gray-600 hover:bg-blue-50 hover:text-[#2563eb]'; ?>">
                         <i class="fas fa-trash-alt mr-2"></i>Trash (<?php echo $archived_count; ?>)
                     </a>
                 </div>
@@ -1272,25 +1269,15 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
             <?php if (!$show_archived): ?>
             <div class="bg-white rounded-xl shadow-lg border border-gray-200 overflow-hidden mb-6">
                 <div class="p-6 border-b border-gray-200 bg-white">
-                    <div class="flex items-center justify-between mb-4">
+                    <div class="flex items-center mb-4">
                         <h3 class="text-lg font-semibold text-gray-900 flex items-center gap-2">
                             <i class="fas fa-filter text-[#1e3a5f]"></i>
                             Filter Excuse Requests
                         </h3>
-                        <div class="flex items-center gap-2">
-                            <span class="filter-tag">
-                                <i class="fas fa-sliders-h"></i>
-                                Active Filters: <span id="activeFilterCount" class="font-bold">0</span>
-                            </span>
-                            <button onclick="resetAllFilters()" class="text-sm text-gray-500 hover:text-gray-700 flex items-center gap-1">
-                                <i class="fas fa-undo-alt"></i>
-                                Reset All
-                            </button>
-                        </div>
                     </div>
                     
                     <form id="filterForm" method="GET" action="excuse_management.php">
-                        <div class="grid grid-cols-1 lg:grid-cols-4 gap-4">
+                        <div class="grid grid-cols-1 lg:grid-cols-5 gap-4">
                             <!-- Search by Name -->
                             <div class="col-span-1 lg:col-span-2">
                                 <label class="block text-sm font-medium text-gray-700 mb-2">
@@ -1339,27 +1326,7 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
                                     <?php endforeach; ?>
                                 </select>
                             </div>
-                        </div>
-                        
-                        <div class="grid grid-cols-1 md:grid-cols-5 gap-4 mt-4">
-                            <!-- Event Filter -->
-                            <?php if (!empty($events)): ?>
-                            <div>
-                                <label class="block text-sm font-medium text-gray-700 mb-2">
-                                    <i class="fas fa-calendar-alt text-gray-400 mr-1"></i>
-                                    Event
-                                </label>
-                                <select name="event_id" id="filterEvent" class="w-full px-4 py-3 border-2 border-gray-200 rounded-xl focus:border-[#1e3a5f] focus:ring-2 focus:ring-[#1e3a5f]/20 transition-all text-sm bg-white">
-                                    <option value="">All Events</option>
-                                    <?php foreach ($events as $e): ?>
-                                        <option value="<?php echo $e['id']; ?>" <?php echo (isset($_GET['event_id']) && $_GET['event_id'] == $e['id']) ? 'selected' : ''; ?>>
-                                            <?php echo htmlspecialchars($e['event_name']); ?> (<?php echo date('M d, Y', strtotime($e['event_date'])); ?>)
-                                        </option>
-                                    <?php endforeach; ?>
-                                </select>
-                            </div>
-                            <?php endif; ?>
-                            
+
                             <!-- Status Filter -->
                             <div>
                                 <label class="block text-sm font-medium text-gray-700 mb-2">
@@ -1373,66 +1340,73 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
                                     <option value="denied" <?php echo (isset($_GET['status']) && $_GET['status'] == 'denied') ? 'selected' : ''; ?>>Denied</option>
                                 </select>
                             </div>
-                            
-                            <!-- Course Filter -->
-                            <div>
-                                <label class="block text-sm font-medium text-gray-700 mb-2">
-                                    <i class="fas fa-graduation-cap text-gray-400 mr-1"></i>
-                                    Course
-                                </label>
-                                <select name="course" id="filterCourse" class="w-full px-4 py-3 border-2 border-gray-200 rounded-xl focus:border-[#1e3a5f] focus:ring-2 focus:ring-[#1e3a5f]/20 transition-all text-sm bg-white">
-                                    <option value="">All Courses</option>
-                                    <?php foreach ($courses as $c): ?>
-                                        <option value="<?php echo htmlspecialchars($c['course']); ?>" <?php echo (isset($_GET['course']) && $_GET['course'] == $c['course']) ? 'selected' : ''; ?>>
-                                            <?php echo htmlspecialchars($c['course']); ?>
-                                        </option>
-                                    <?php endforeach; ?>
-                                </select>
-                            </div>
-                            
-                            <!-- Date Range Filter -->
-                            <div>
-                                <label class="block text-sm font-medium text-gray-700 mb-2">
-                                    <i class="fas fa-calendar-alt text-gray-400 mr-1"></i>
-                                    From Date
-                                </label>
-                                <input type="date" name="date_from" id="dateFrom" value="<?php echo isset($_GET['date_from']) ? htmlspecialchars($_GET['date_from']) : ''; ?>" 
-                                       class="w-full px-4 py-3 border-2 border-gray-200 rounded-xl focus:border-[#1e3a5f] focus:ring-2 focus:ring-[#1e3a5f]/20 transition-all text-sm">
-                            </div>
-                            
-                            <!-- Attachment Filter -->
-                            <div>
-                                <label class="block text-sm font-medium text-gray-700 mb-2">
-                                    <i class="fas fa-paperclip text-gray-400 mr-1"></i>
-                                    Attachments
-                                </label>
-                                <select name="attachment" id="filterAttachment" class="w-full px-4 py-3 border-2 border-gray-200 rounded-xl focus:border-[#1e3a5f] focus:ring-2 focus:ring-[#1e3a5f]/20 transition-all text-sm bg-white">
-                                    <option value="">All</option>
-                                    <option value="with" <?php echo (isset($_GET['attachment']) && $_GET['attachment'] == 'with') ? 'selected' : ''; ?>>With Attachments</option>
-                                    <option value="without" <?php echo (isset($_GET['attachment']) && $_GET['attachment'] == 'without') ? 'selected' : ''; ?>>Without Attachments</option>
-                                </select>
-                            </div>
                         </div>
                         
                         <div class="flex justify-end mt-4 gap-2">
-                            <button type="submit" class="px-6 py-2.5 bg-[#1e3a5f] text-white rounded-lg hover:bg-[#2d5a7a] transition-all flex items-center gap-2">
+                            <button type="submit" class="px-6 py-2.5 bg-[#2563eb] text-white rounded-lg hover:bg-[#1d4ed8] transition-all flex items-center gap-2">
                                 <i class="fas fa-search"></i>
                                 Apply Filters
                             </button>
-                            <a href="excuse_management.php" class="px-6 py-2.5 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 transition-all">
+                            <a href="excuse_management.php" class="px-6 py-2.5 bg-[#2563eb] text-white rounded-lg hover:bg-[#1d4ed8] transition-all">
                                 Clear
                             </a>
                         </div>
                     </form>
-                    
-                    <!-- Active Filters Display -->
-                    <div id="activeFilters" class="mt-4 flex flex-wrap gap-2"></div>
                 </div>
             </div>
             <?php endif; ?>
             
             <!-- Excuses Table -->
             <div class="bg-white rounded-xl shadow-lg border border-gray-200 overflow-hidden">
+                <!-- Bulk Actions -->
+                <div class="px-6 py-4 border-b border-gray-200 bg-gray-50 flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
+                    <div class="flex flex-wrap items-center gap-4">
+                        <div class="flex items-center gap-2">
+                            <span class="text-sm text-gray-700" id="selectedCount">0 selected</span>
+                            <button type="button" onclick="selectAll()" class="text-xs text-blue-600 hover:text-blue-800 font-medium">Select All</button>
+                            <button type="button" onclick="deselectAll()" class="text-xs text-gray-600 hover:text-gray-800 font-medium">Clear</button>
+                        </div>
+                    </div>
+
+                    <?php if (!$show_archived): ?>
+                    <div class="flex flex-wrap items-center gap-2">
+                        <button type="button" id="bulkApproveBtn"
+                                onclick="showBulkActionConfirmModal('approve')" disabled
+                                class="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white transition-all hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50">
+                            <i class="fas fa-check-circle"></i>
+                            Approve Selected
+                        </button>
+                        <button type="button" id="bulkDenyBtn"
+                                onclick="showBulkActionConfirmModal('deny')" disabled
+                                class="inline-flex items-center gap-2 rounded-lg bg-rose-600 px-4 py-2 text-sm font-semibold text-white transition-all hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-50">
+                            <i class="fas fa-ban"></i>
+                            Deny Selected
+                        </button>
+                        <button type="button" id="bulkTrashBtn"
+                                onclick="showBulkActionConfirmModal('trash')" disabled
+                                class="inline-flex items-center gap-2 rounded-lg bg-slate-700 px-4 py-2 text-sm font-semibold text-white transition-all hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50">
+                            <i class="fas fa-trash-alt"></i>
+                            Move to Trash
+                        </button>
+                    </div>
+                    <?php else: ?>
+                    <div class="flex flex-wrap items-center gap-2">
+                        <button type="button" id="bulkRestoreBtn"
+                                onclick="showBulkRestoreAllModal()" disabled
+                                class="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white transition-all hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50">
+                            <i class="fas fa-undo-alt"></i>
+                            Restore Selected
+                        </button>
+                        <button type="button" id="bulkPermanentDeleteBtn"
+                                onclick="showBulkPermanentDeleteModal()" disabled
+                                class="inline-flex items-center gap-2 rounded-lg bg-red-600 px-4 py-2 text-sm font-semibold text-white transition-all hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-50">
+                            <i class="fas fa-trash-alt"></i>
+                            Permanently Delete
+                        </button>
+                    </div>
+                    <?php endif; ?>
+                </div>
+                
                 <div class="table-container">
                     <table class="w-full" id="excusesTable">
                         <thead class="bg-gray-50 sticky top-0 z-10">
@@ -1440,16 +1414,14 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
                                 <th class="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">
                                     <div class="flex items-center gap-2">
                                         <input type="checkbox" id="selectAll" class="w-4 h-4 rounded border-gray-300 text-[#1e3a5f] focus:ring-[#1e3a5f]">
-                                        <span>Name</span>
+                                        <span>Full name</span>
                                     </div>
                                 </th>
-                                <th class="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Type / Reason</th>
+                                <th class="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Type</th>
                                 <th class="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Event</th>
                                 <th class="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Company & Platoon</th>
                                 <th class="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Date Filed</th>
                                 <th class="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Status</th>
-                                <th class="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Attachments</th>
-                                <th class="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Actions</th>
                             </tr>
                         </thead>
                         <tbody class="bg-white divide-y divide-gray-200" id="tableBody">
@@ -1464,18 +1436,13 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
                             $platoon = isset($_GET['platoon']) && $_GET['platoon'] !== '' ? $_GET['platoon'] : null;
                             $company = isset($_GET['company']) && $_GET['company'] !== '' ? $_GET['company'] : null;
                             $status = isset($_GET['status']) && $_GET['status'] !== '' ? $_GET['status'] : null;
-                            $course = isset($_GET['course']) && $_GET['course'] !== '' ? $_GET['course'] : null;
-                            $event_id = isset($_GET['event_id']) && $_GET['event_id'] !== '' ? $_GET['event_id'] : null;
-                            $date_from = isset($_GET['date_from']) ? $_GET['date_from'] : null;
-                            $date_to = isset($_GET['date_to']) ? $_GET['date_to'] : null;
-                            $attachment = isset($_GET['attachment']) ? $_GET['attachment'] : null;
                             
                             // Build cadet query
                             $query = "SELECT 
                                 ce.*, 
-                                ca.first_name, ca.last_name, ca.middle_name, ca.username,
-                                ca.platoon, ca.company, ca.course,
-                                CONCAT(ca.first_name, ' ', ca.last_name) as full_name,
+                                ca.first_name, ca.last_name, ca.middle_name, ca.email,
+                                ca.platoon, ca.company,
+                                TRIM(CONCAT_WS(' ', ca.first_name, NULLIF(TRIM(ca.middle_name), ''), ca.last_name)) as full_name,
                                 e.id as event_id,
                                 e.event_name,
                                 e.event_date,
@@ -1495,7 +1462,8 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
                             $params = [];
                             
                             if ($search !== '%%') {
-                                $query .= " AND (ca.first_name LIKE ? OR ca.last_name LIKE ? OR CONCAT(ca.first_name, ' ', ca.last_name) LIKE ?)";
+                                $query .= " AND (ca.first_name LIKE ? OR ca.middle_name LIKE ? OR ca.last_name LIKE ? OR TRIM(CONCAT_WS(' ', ca.first_name, NULLIF(TRIM(ca.middle_name), ''), ca.last_name)) LIKE ?)";
+                                $params[] = $search;
                                 $params[] = $search;
                                 $params[] = $search;
                                 $params[] = $search;
@@ -1508,32 +1476,10 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
                                 $query .= " AND ca.company = ?";
                                 $params[] = $company;
                             }
-                            if ($course) {
-                                $query .= " AND ca.course = ?";
-                                $params[] = $course;
-                            }
-                            if ($event_id) {
-                                $query .= " AND ce.event_id = ?";
-                                $params[] = $event_id;
-                            }
                             if ($status && !$show_archived) {
                                 $query .= " AND ce.status = ?";
                                 $params[] = $status;
                             }
-                            if ($date_from) {
-                                $query .= " AND DATE(ce.created_at) >= ?";
-                                $params[] = $date_from;
-                            }
-                            if ($date_to) {
-                                $query .= " AND DATE(ce.created_at) <= ?";
-                                $params[] = $date_to;
-                            }
-                            if ($attachment === 'with') {
-                                $query .= " AND ce.attachment_path IS NOT NULL AND ce.attachment_path != '' AND ce.attachment_path != 'null' AND ce.attachment_path != '[]'";
-                            } elseif ($attachment === 'without') {
-                                $query .= " AND (ce.attachment_path IS NULL OR ce.attachment_path = '' OR ce.attachment_path = 'null' OR ce.attachment_path = '[]')";
-                            }
-                            
                             // Add pagination
                             $query .= " ORDER BY ce.created_at DESC LIMIT ? OFFSET ?";
                             
@@ -1552,7 +1498,7 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
                                             
                             if (empty($excuses)): ?>
                                 <tr>
-                                    <td colspan="8" class="px-6 py-16">
+                                    <td colspan="6" class="px-6 py-16">
                                         <div class="empty-state">
                                             <div class="mx-auto w-24 h-24 mb-6 rounded-full bg-gradient-to-br from-gray-100 to-gray-200 flex items-center justify-center">
                                                 <i class="fas fa-file-signature text-gray-400 text-4xl"></i>
@@ -1575,89 +1521,30 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
                                     </td>
                                 </tr>
                             <?php else: ?>
-                                <?php foreach ($excuses as $excuse): 
-                                    // Parse attachment paths
-                                    $attachments = [];
-                                    $attachment_count = 0;
-                                    if (!empty($excuse['attachment_path'])) {
-                                        $decoded = json_decode($excuse['attachment_path'], true);
-                                        if (is_array($decoded)) {
-                                            $attachments = $decoded;
-                                            $attachment_count = count($attachments);
-                                        } elseif (is_string($excuse['attachment_path']) && $excuse['attachment_path'] !== 'null' && $excuse['attachment_path'] !== '') {
-                                            // Backward compatibility for single attachment
-                                            $attachments = [$excuse['attachment_path']];
-                                            $attachment_count = 1;
-                                        }
-                                    }
-                                ?>
-                                    <tr class="excuse-card hover:bg-gray-50/50 transition-all <?php echo $excuse['is_archived'] ? 'archived' : ''; ?>" data-excuse-id="<?php echo $excuse['id']; ?>">
+                                <?php foreach ($excuses as $excuse): ?>
+                                    <tr class="excuse-card hover:bg-gray-50/50 transition-all cursor-pointer <?php echo $excuse['is_archived'] ? 'archived' : ''; ?>"
+                                        data-excuse-id="<?php echo $excuse['id']; ?>"
+                                        onclick="handleExcuseRowClick(event, <?php echo $excuse['id']; ?>)">
                                         <td class="px-6 py-4">
-                                            <div class="flex items-start gap-3">
-                                                <input type="checkbox" class="row-checkbox w-4 h-4 mt-2 rounded border-gray-300 text-[#1e3a5f] focus:ring-[#1e3a5f]" value="<?php echo $excuse['id']; ?>" <?php echo (!$show_archived && $excuse['is_archived']) ? 'disabled' : ''; ?>>
-                                                <div>
-                                                    <div class="flex items-center gap-2">
-                                                        <div class="w-10 h-10 rounded-full bg-gradient-to-br from-[#1e3a5f] to-[#2d5a7a] flex items-center justify-center text-white font-semibold text-sm shadow-lg">
-                                                            <?php echo strtoupper(substr($excuse['first_name'], 0, 1) . substr($excuse['last_name'], 0, 1)); ?>
-                                                        </div>
-                                                        <div>
-                                                            <div class="font-semibold text-gray-900">
-                                                                <?php echo htmlspecialchars($excuse['first_name'] . ' ' . $excuse['last_name']); ?>
-                                                                <?php if (!$show_archived && $excuse['status'] === 'approved' && !empty($excuse['event_id']) && $excuse['has_attendance'] == 0): ?>
-                                                                    <span class="auto-excused-badge" title="Attendance will be marked as excused upon approval">
-                                                                        <i class="fas fa-clock"></i> Pending Attendance
-                                                                    </span>
-                                                                <?php elseif (!$show_archived && $excuse['status'] === 'approved' && !empty($excuse['event_id']) && $excuse['has_attendance'] > 0): ?>
-                                                                    <span class="auto-excused-badge" title="Attendance marked as excused">
-                                                                        <i class="fas fa-check"></i> Excused
-                                                                    </span>
-                                                                <?php endif; ?>
-                                                            </div>
-                                                            <div class="flex items-center gap-2 mt-1">
-                                                                <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-blue-100 text-blue-700">
-                                                                    <i class="fas fa-user-graduate mr-1"></i>
-                                                                    CADET
-                                                                </span>
-                                                                <span class="text-xs text-gray-500">
-                                                                    @<?php echo htmlspecialchars($excuse['username']); ?>
-                                                                </span>
-                                                            </div>
-                                                        </div>
-                                                    </div>
+                                            <div class="flex items-center gap-3">
+                                                <input type="checkbox" class="row-checkbox w-4 h-4 rounded border-gray-300 text-[#1e3a5f] focus:ring-[#1e3a5f]" value="<?php echo $excuse['id']; ?>" <?php echo (!$show_archived && $excuse['is_archived']) ? 'disabled' : ''; ?>>
+                                                <div class="font-semibold text-gray-900">
+                                                    <?php echo htmlspecialchars($excuse['full_name']); ?>
                                                 </div>
                                             </div>
                                         </td>
                                         <td class="px-6 py-4">
-                                            <div class="space-y-2">
-                                                <span class="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-purple-100 text-purple-800">
-                                                    <i class="fas fa-tag mr-1"></i>
-                                                    <?php echo htmlspecialchars(ucwords(str_replace('_', ' ', $excuse['excuse_type'] ?? 'General'))); ?>
-                                                </span>
-                                                <div class="text-sm text-gray-700 line-clamp-2">
-                                                    <?php echo htmlspecialchars($excuse['reason']); ?>
-                                                </div>
-                                                <?php if (!empty($excuse['remarks'])): ?>
-                                                    <div class="text-xs text-gray-500 bg-gray-50 p-2 rounded-lg mt-1">
-                                                        <span class="font-medium">Remarks:</span> 
-                                                        <?php echo htmlspecialchars($excuse['remarks']); ?>
-                                                    </div>
-                                                <?php endif; ?>
+                                            <div class="text-sm font-medium text-gray-900">
+                                                <?php echo htmlspecialchars(ucwords(str_replace('_', ' ', $excuse['excuse_type'] ?? 'General'))); ?>
                                             </div>
                                         </td>
                                         <td class="px-6 py-4">
                                             <?php if (!empty($excuse['event_name'])): ?>
-                                                <div class="event-badge">
-                                                    <i class="fas fa-calendar-day mr-1"></i>
+                                                <div class="text-sm font-medium text-gray-900">
                                                     <?php echo htmlspecialchars($excuse['event_name']); ?>
                                                 </div>
-                                                <?php if (!empty($excuse['event_date'])): ?>
-                                                    <div class="text-xs text-gray-500 mt-2">
-                                                        <?php echo date('M d, Y', strtotime($excuse['event_date'])); ?>
-                                                    </div>
-                                                <?php endif; ?>
                                             <?php else: ?>
-                                                <span class="event-warning">
-                                                    <i class="fas fa-exclamation-triangle mr-1"></i>
+                                                <span class="text-sm text-gray-500">
                                                     No event specified
                                                 </span>
                                             <?php endif; ?>
@@ -1680,12 +1567,6 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
                                                         Platoon <?php echo htmlspecialchars($excuse['platoon'] ?? 'N/A'); ?>
                                                     </span>
                                                 </div>
-                                                <?php if (!empty($excuse['course'])): ?>
-                                                    <div class="text-xs text-gray-500 mt-1">
-                                                        <i class="fas fa-graduation-cap mr-1"></i>
-                                                        <?php echo htmlspecialchars($excuse['course']); ?>
-                                                    </div>
-                                                <?php endif; ?>
                                             </div>
                                         </td>
                                         <td class="px-6 py-4">
@@ -1706,12 +1587,6 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
                                                         <?php echo date('h:i A', strtotime($excuse['created_at'])); ?>
                                                     </span>
                                                 </div>
-                                                <?php if (!empty($excuse['reviewed_at'])): ?>
-                                                    <div class="text-xs text-gray-500 mt-1 pt-1 border-t border-gray-100">
-                                                        <i class="fas fa-check-circle text-green-600 mr-1"></i>
-                                                        Reviewed: <?php echo date('M d, Y', strtotime($excuse['reviewed_at'])); ?>
-                                                    </div>
-                                                <?php endif; ?>
                                                 <?php if ($excuse['is_archived']): ?>
                                                     <div class="text-xs text-gray-500 mt-1">
                                                         <i class="fas fa-trash-alt text-gray-400 mr-1"></i>
@@ -1722,19 +1597,27 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
                                         </td>
                                         <td class="px-6 py-4">
                                             <?php if (!$excuse['is_archived']): ?>
-                                                <!-- Status Dropdown for active excuses -->
-                                                <select class="status-dropdown <?php echo $excuse['status']; ?>" 
-                                                        onchange="showStatusUpdateModal(this.value, <?php echo $excuse['id']; ?>, '<?php echo htmlspecialchars($excuse['first_name'] . ' ' . $excuse['last_name']); ?>', '<?php echo htmlspecialchars($excuse['event_id']); ?>')"
-                                                        data-current-status="<?php echo $excuse['status']; ?>">
-                                                    <option value="pending" <?php echo $excuse['status'] == 'pending' ? 'selected' : ''; ?>>Pending</option>
-                                                    <option value="approved" <?php echo $excuse['status'] == 'approved' ? 'selected' : ''; ?>>Approved</option>
-                                                    <option value="denied" <?php echo $excuse['status'] == 'denied' ? 'selected' : ''; ?>>Denied</option>
-                                                </select>
-                                                <?php if ($excuse['status'] === 'approved' && !empty($excuse['event_id'])): ?>
-                                                    <div class="text-xs text-green-600 mt-2 flex items-center gap-1">
-                                                        <i class="fas fa-check-circle"></i>
-                                                        Attendance will be marked as excused
+                                                <?php if ($excuse['status'] === 'approved'): ?>
+                                                    <!-- Locked status badge for approved excuses -->
+                                                    <div class="flex items-center gap-2">
+                                                        <span class="status-badge status-approved">
+                                                            <i class="fas fa-check-circle"></i>
+                                                            Approved
+                                                        </span>
+                                                        <span class="text-xs text-gray-500 flex items-center gap-1">
+                                                            <i class="fas fa-lock"></i>
+                                                            Locked
+                                                        </span>
                                                     </div>
+                                                <?php else: ?>
+                                                    <!-- Status Dropdown for non-approved excuses -->
+                                                    <select class="status-dropdown <?php echo $excuse['status']; ?>" 
+                                                            onchange="showStatusUpdateModal(this.value, <?php echo $excuse['id']; ?>, <?php echo htmlspecialchars(json_encode($excuse['full_name']), ENT_QUOTES, 'UTF-8'); ?>, <?php echo htmlspecialchars(json_encode($excuse['event_id']), ENT_QUOTES, 'UTF-8'); ?>, this)"
+                                                            data-current-status="<?php echo $excuse['status']; ?>">
+                                                        <option value="pending" <?php echo $excuse['status'] == 'pending' ? 'selected' : ''; ?>>Pending</option>
+                                                        <option value="approved" <?php echo $excuse['status'] == 'approved' ? 'selected' : ''; ?>>Approved</option>
+                                                        <option value="denied" <?php echo $excuse['status'] == 'denied' ? 'selected' : ''; ?>>Denied</option>
+                                                    </select>
                                                 <?php endif; ?>
                                             <?php else: ?>
                                                 <!-- Status badge for archived excuses -->
@@ -1744,80 +1627,6 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
                                                 </span>
                                             <?php endif; ?>
                                         </td>
-                                        <td class="px-6 py-4">
-                                            <?php if ($attachment_count > 0): ?>
-                                                <div class="flex flex-col items-start gap-2">
-                                                    <span class="attachment-count-badge">
-                                                        <i class="fas fa-paperclip"></i>
-                                                        <?php echo $attachment_count; ?> image<?php echo $attachment_count > 1 ? 's' : ''; ?>
-                                                    </span>
-                                                    <div class="attachment-gallery">
-                                                        <?php 
-                                                        $display_count = min(3, $attachment_count);
-                                                        for ($i = 0; $i < $display_count; $i++): 
-                                                            $attachment = $attachments[$i];
-                                                            $file_ext = strtolower(pathinfo($attachment, PATHINFO_EXTENSION));
-                                                            $is_image = in_array($file_ext, ['jpg', 'jpeg', 'png', 'gif']);
-                                                        ?>
-                                                            <?php if ($is_image): ?>
-                                                                <img src="../../uploads/excuses/<?php echo $attachment; ?>" 
-                                                                     alt="Attachment" 
-                                                                     class="attachment-thumbnail"
-                                                                     onclick="viewAttachment('<?php echo '../../uploads/excuses/' . $attachment; ?>', '<?php echo htmlspecialchars($excuse['first_name'] . ' ' . $excuse['last_name']); ?>')"
-                                                                     title="<?php echo $attachment; ?>">
-                                                            <?php else: ?>
-                                                                <div class="w-[50px] h-[50px] rounded-lg bg-gray-100 flex items-center justify-center cursor-pointer hover:bg-gray-200 transition-all"
-                                                                     onclick="viewAttachment('<?php echo '../../uploads/excuses/' . $attachment; ?>', '<?php echo htmlspecialchars($excuse['first_name'] . ' ' . $excuse['last_name']); ?>')"
-                                                                     title="<?php echo $attachment; ?>">
-                                                                    <i class="fas fa-file text-gray-500 text-xl"></i>
-                                                                </div>
-                                                            <?php endif; ?>
-                                                        <?php endfor; ?>
-                                                        
-                                                        <?php if ($attachment_count > 3): ?>
-                                                            <div class="w-[50px] h-[50px] rounded-lg bg-gray-100 flex items-center justify-center cursor-pointer hover:bg-gray-200 transition-all"
-                                                                 onclick="viewAllAttachments(<?php echo htmlspecialchars(json_encode($attachments)); ?>, '<?php echo htmlspecialchars($excuse['first_name'] . ' ' . $excuse['last_name']); ?>')"
-                                                                 title="View all <?php echo $attachment_count; ?> images">
-                                                                <span class="text-sm font-bold text-gray-600">+<?php echo $attachment_count - 3; ?></span>
-                                                            </div>
-                                                        <?php endif; ?>
-                                                    </div>
-                                                </div>
-                                            <?php else: ?>
-                                                <span class="text-sm text-gray-400 flex items-center gap-2">
-                                                    <i class="fas fa-paperclip"></i>
-                                                    No attachments
-                                                </span>
-                                            <?php endif; ?>
-                                        </td>
-                                        <td class="px-6 py-4">
-                                            <div class="flex items-center gap-2">
-                                                <button onclick="viewDetails(<?php echo $excuse['id']; ?>)"
-                                                        class="p-2 bg-gray-100 text-gray-600 rounded-lg hover:bg-gray-200 transition-all action-button"
-                                                        title="View Details">
-                                                    <i class="fas fa-eye"></i>
-                                                </button>
-                                                
-                                                <?php if (!$excuse['is_archived']): ?>
-                                                    <button onclick="showDeleteModal(<?php echo $excuse['id']; ?>, '<?php echo htmlspecialchars($excuse['first_name'] . ' ' . $excuse['last_name']); ?>', false)"
-                                                            class="p-2 bg-gradient-to-r from-yellow-500 to-yellow-600 text-white rounded-lg hover:from-yellow-600 hover:to-yellow-700 transition-all shadow-sm hover:shadow-md action-button"
-                                                            title="Move to Trash">
-                                                        <i class="fas fa-trash-alt"></i>
-                                                    </button>
-                                                <?php else: ?>
-                                                    <button onclick="showRestoreModal(<?php echo $excuse['id']; ?>, '<?php echo htmlspecialchars($excuse['first_name'] . ' ' . $excuse['last_name']); ?>')"
-                                                            class="p-2 bg-gradient-to-r from-green-600 to-emerald-700 text-white rounded-lg hover:from-green-700 hover:to-emerald-800 transition-all shadow-sm hover:shadow-md action-button"
-                                                            title="Restore">
-                                                        <i class="fas fa-undo"></i>
-                                                    </button>
-                                                    <button onclick="showDeleteModal(<?php echo $excuse['id']; ?>, '<?php echo htmlspecialchars($excuse['first_name'] . ' ' . $excuse['last_name']); ?>', true)"
-                                                            class="p-2 bg-gradient-to-r from-red-600 to-red-700 text-white rounded-lg hover:from-red-700 hover:to-red-800 transition-all shadow-sm hover:shadow-md action-button delete-button"
-                                                            title="Permanently Delete">
-                                                        <i class="fas fa-trash"></i>
-                                                    </button>
-                                                <?php endif; ?>
-                                            </div>
-                                        </td>
                                     </tr>
                                 <?php endforeach; ?>
                             <?php endif; ?>
@@ -1825,39 +1634,8 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
                     </table>
                 </div>
                 
-                <!-- Bulk Actions & Pagination -->
-                <div class="px-6 py-4 border-t border-gray-200 bg-gray-50 flex items-center justify-between">
-                    <div class="flex items-center gap-4">
-                        <div class="flex items-center gap-2">
-                            <span class="text-sm text-gray-700" id="selectedCount">0 selected</span>
-                            <button onclick="selectAll()" class="text-xs text-blue-600 hover:text-blue-800 font-medium">Select All</button>
-                            <button onclick="deselectAll()" class="text-xs text-gray-600 hover:text-gray-800 font-medium">Clear</button>
-                        </div>
-                        
-                        <div class="h-4 w-px bg-gray-300"></div>
-                        
-                        <?php if (!$show_archived): ?>
-                        <select id="bulkAction" class="text-sm border-2 border-gray-200 rounded-lg px-3 py-1.5 focus:border-[#1e3a5f] focus:ring-2 focus:ring-[#1e3a5f]/20">
-                            <option value="">Bulk Actions</option>
-                            <option value="approve">Approve Selected</option>
-                            <option value="deny">Deny Selected</option>
-                            <option value="delete">Move to Trash</option>
-                        </select>
-                        <?php else: ?>
-                        <select id="bulkAction" class="text-sm border-2 border-gray-200 rounded-lg px-3 py-1.5 focus:border-[#1e3a5f] focus:ring-2 focus:ring-[#1e3a5f]/20">
-                            <option value="">Bulk Actions</option>
-                            <option value="restore_all">Restore All</option>
-                            <option value="delete">Permanently Delete</option>
-                        </select>
-                        <input type="hidden" id="permanentDelete" value="1">
-                        <?php endif; ?>
-                        
-                        <button onclick="executeBulkAction()" class="px-4 py-1.5 bg-[#1e3a5f] text-white rounded-lg text-sm hover:bg-[#2d5a7a] transition-all">
-                            Apply
-                        </button>
-                    </div>
-                    
-                    <!-- Pagination -->
+                <!-- Pagination -->
+                <div class="px-6 py-4 border-t border-gray-200 bg-gray-50 flex justify-end">
                     <?php
                     // Get total count for pagination
                     $count_query = "SELECT COUNT(*) FROM cadet_excuses ce 
@@ -1872,8 +1650,8 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
                     
                     $count_params = [];
                     if ($search !== '%%') {
-                        $count_query .= " AND (ca.first_name LIKE ? OR ca.last_name LIKE ? OR CONCAT(ca.first_name, ' ', ca.last_name) LIKE ?)";
-                        $count_params = [$search, $search, $search];
+                        $count_query .= " AND (ca.first_name LIKE ? OR ca.middle_name LIKE ? OR ca.last_name LIKE ? OR TRIM(CONCAT_WS(' ', ca.first_name, NULLIF(TRIM(ca.middle_name), ''), ca.last_name)) LIKE ?)";
+                        $count_params = [$search, $search, $search, $search];
                     }
                     if ($platoon) {
                         $count_query .= " AND ca.platoon = ?";
@@ -1882,14 +1660,6 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
                     if ($company) {
                         $count_query .= " AND ca.company = ?";
                         $count_params[] = $company;
-                    }
-                    if ($course) {
-                        $count_query .= " AND ca.course = ?";
-                        $count_params[] = $course;
-                    }
-                    if ($event_id) {
-                        $count_query .= " AND ce.event_id = ?";
-                        $count_params[] = $event_id;
                     }
                     if ($status && !$show_archived) {
                         $count_query .= " AND ce.status = ?";
@@ -1933,64 +1703,129 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
     </div>
     
     <!-- Status Update Modal -->
-    <div id="statusUpdateModal" class="fixed inset-0 bg-gray-900/50 backdrop-blur-sm overflow-y-auto h-full w-full hidden z-50">
-        <div class="relative top-20 mx-auto p-5 w-full max-w-md modal-content">
-            <div class="bg-white rounded-2xl shadow-2xl overflow-hidden">
-                <div class="p-6">
-                    <div class="text-center">
-                        <div class="mx-auto flex items-center justify-center h-20 w-20 rounded-full bg-gradient-to-r from-blue-100 to-indigo-100 mb-4">
-                            <i class="fas fa-edit text-blue-600 text-4xl"></i>
+    <div id="statusUpdateModal" class="fixed inset-0 modal-overlay hidden z-50 flex items-center justify-center overflow-y-auto p-4 sm:p-6">
+        <div class="modal-content w-full max-w-2xl">
+            <div class="bg-white rounded-xl shadow-2xl overflow-hidden border border-gray-200">
+                <div id="statusModalHeader" class="bg-blue-600 px-8 py-6">
+                    <div class="flex items-center justify-between">
+                        <div class="flex items-center gap-4">
+                            <div class="flex items-center justify-center h-14 w-14 rounded-full bg-white/10 backdrop-blur-sm">
+                                <i id="statusModalHeaderIcon" class="fas fa-pen text-white text-2xl"></i>
+                            </div>
+                            <div>
+                                <h3 id="statusModalTitle" class="text-xl font-bold text-white">Update Status</h3>
+                                <p id="statusModalSubtitle" class="text-blue-100 text-sm mt-1">Review the details before proceeding</p>
+                            </div>
                         </div>
-                        <h3 class="text-xl font-bold text-gray-900 mb-2" id="statusModalTitle">Update Status</h3>
-                        <p class="text-gray-600 mb-6" id="statusModalMessage">
-                            Are you sure you want to update this excuse request status?
-                        </p>
-                        <div id="attendanceNotice" class="hidden mb-4 p-3 bg-purple-50 border border-purple-200 rounded-lg text-sm text-purple-700">
-                            <i class="fas fa-info-circle mr-2"></i>
-                            <span id="attendanceNoticeText">Approving this excuse will automatically mark attendance as excused for the associated event.</span>
-                        </div>
+                        <button type="button" onclick="closeStatusUpdateModal()" class="text-white/80 hover:text-white transition-colors">
+                            <i class="fas fa-times text-xl"></i>
+                        </button>
                     </div>
-                    
-                    <form id="statusUpdateForm" method="POST" class="space-y-4">
-                        <input type="hidden" name="excuse_id" id="statusExcuseId">
-                        <input type="hidden" name="status" id="statusValue">
-                        <input type="hidden" name="update_excuse_status" value="1">
-                        
-                        <div>
-                            <label class="block text-sm font-medium text-gray-700 mb-2">
-                                <i class="fas fa-pen mr-1"></i>
-                                Remarks (Optional)
-                            </label>
-                            <textarea name="remarks" id="statusRemarks" rows="3"
-                                      class="w-full px-4 py-3 border-2 border-gray-200 rounded-xl focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 transition-all text-sm"
-                                      placeholder="Add any remarks or notes..."></textarea>
+                </div>
+
+                <form id="statusUpdateForm" method="POST">
+                    <input type="hidden" name="excuse_id" id="statusExcuseId">
+                    <input type="hidden" name="status" id="statusValue">
+                    <input type="hidden" name="update_excuse_status" value="1">
+
+                    <div class="p-8">
+                        <div class="text-center mb-6">
+                            <div id="statusModalIconWrap" class="mx-auto flex items-center justify-center h-20 w-20 rounded-full mb-4 border-4">
+                                <i id="statusModalIcon" class="fas text-3xl"></i>
+                            </div>
+                            <h4 id="statusModalTitleText" class="text-lg font-semibold text-gray-900 mb-3">
+                                Individual Status Update
+                            </h4>
+                            <p id="statusModalMessage" class="text-gray-600 text-sm max-w-md mx-auto">
+                                Are you sure you want to update this excuse request status?
+                            </p>
                         </div>
-                        
-                        <div class="bg-blue-50 rounded-xl p-4 text-sm text-blue-700" id="statusInfo">
-                            <i class="fas fa-info-circle mr-2"></i>
-                            <span id="statusInfoText">The status will be updated and the cadet will be notified.</span>
+
+                        <div class="space-y-4">
+                            <div class="grid gap-4 md:grid-cols-2">
+                                <div class="bg-gray-50 rounded-xl p-4 border border-gray-200">
+                                    <div class="flex items-center gap-3">
+                                        <div class="w-10 h-10 rounded-full bg-blue-100 flex items-center justify-center">
+                                            <i class="fas fa-user text-blue-600"></i>
+                                        </div>
+                                        <div>
+                                            <p class="text-sm font-semibold text-gray-700">Cadet</p>
+                                            <p id="statusCadetName" class="text-base font-semibold text-gray-900">-</p>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <div class="bg-gray-50 rounded-xl p-4 border border-gray-200">
+                                    <div class="flex items-center gap-3">
+                                        <div id="statusTargetIconWrap" class="w-10 h-10 rounded-full bg-blue-100 flex items-center justify-center">
+                                            <i id="statusTargetIcon" class="fas fa-pen text-blue-600"></i>
+                                        </div>
+                                        <div>
+                                            <p class="text-sm font-semibold text-gray-700">New Status</p>
+                                            <p id="statusTargetLabel" class="text-2xl font-bold text-blue-600">Pending</p>
+                                            <p class="text-xs text-gray-500 mt-1">
+                                                Current:
+                                                <span id="statusCurrentLabel" class="font-semibold text-gray-700">Pending</span>
+                                            </p>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div id="attendanceNotice" class="hidden rounded-xl p-5 border">
+                                <div class="flex items-start gap-3">
+                                    <i id="attendanceNoticeIcon" class="fas fa-info-circle text-lg mt-0.5"></i>
+                                    <div class="text-sm">
+                                        <p id="attendanceNoticeTitle" class="font-semibold mb-1">Attendance Update</p>
+                                        <p id="attendanceNoticeText" class="leading-relaxed">
+                                            Approving this excuse will automatically mark attendance as excused for the associated event.
+                                        </p>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div id="statusInfo" class="rounded-xl p-5 border">
+                                <div class="flex items-start gap-3">
+                                    <i id="statusInfoIcon" class="fas fa-info-circle text-lg mt-0.5"></i>
+                                    <div class="text-sm">
+                                        <p id="statusInfoTitle" class="font-semibold mb-1">Status Information</p>
+                                        <p id="statusInfoText" class="leading-relaxed">The status will be updated and the cadet will be notified.</p>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div class="bg-gray-50 rounded-xl p-5 border border-gray-200">
+                                <label for="statusRemarks" class="block text-sm font-semibold text-gray-700 mb-3">
+                                    <i class="fas fa-pen mr-2 text-gray-500"></i>
+                                    Remarks (Optional)
+                                </label>
+                                <textarea name="remarks" id="statusRemarks" rows="4"
+                                          class="w-full px-4 py-3 border-2 border-gray-200 rounded-xl focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 transition-all text-sm resize-none"
+                                          placeholder="Add any remarks or notes..."></textarea>
+                            </div>
                         </div>
-                        
-                        <div class="flex gap-3 pt-4">
-                            <button type="button" onclick="closeStatusUpdateModal()" 
-                                    class="flex-1 px-4 py-3 border-2 border-gray-300 text-gray-700 rounded-xl hover:bg-gray-50 transition-all font-medium">
+
+                        <div class="flex gap-4 pt-6 border-t border-gray-200 mt-6">
+                            <button type="button" onclick="closeStatusUpdateModal()"
+                                    class="flex-1 px-6 py-4 border-2 border-gray-300 text-gray-700 rounded-xl hover:bg-gray-50 transition-colors font-semibold text-base flex items-center justify-center gap-2">
+                                <i class="fas fa-times"></i>
                                 Cancel
                             </button>
                             <button type="submit" id="statusConfirmBtn"
-                                    class="flex-1 px-4 py-3 bg-gradient-to-r from-blue-500 to-indigo-600 text-white rounded-xl hover:from-blue-600 hover:to-indigo-700 transition-all font-medium shadow-lg">
-                                <i class="fas fa-check mr-2"></i>
-                                Confirm Update
+                                    class="flex-1 px-6 py-4 text-white rounded-xl transition-all duration-200 font-semibold text-base flex items-center justify-center gap-2 shadow-lg hover:shadow-xl">
+                                <i id="statusConfirmBtnIcon" class="fas fa-check-circle"></i>
+                                <span id="statusConfirmBtnText">Confirm Update</span>
                             </button>
                         </div>
-                    </form>
-                </div>
+                    </div>
+                </form>
             </div>
         </div>
     </div>
     
     <!-- Delete Modal -->
-    <div id="deleteModal" class="fixed inset-0 bg-gray-900/50 backdrop-blur-sm overflow-y-auto h-full w-full hidden z-50">
-        <div class="relative top-20 mx-auto p-5 w-full max-w-md modal-content">
+    <div id="deleteModal" class="fixed inset-0 hidden z-50 flex items-center justify-center overflow-y-auto bg-gray-900/50 p-4 backdrop-blur-sm sm:p-6">
+        <div class="modal-content w-full max-w-md">
             <div class="bg-white rounded-2xl shadow-2xl overflow-hidden">
                 <div class="p-6">
                     <div class="text-center">
@@ -2031,8 +1866,8 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
     </div>
 
     <!-- Restore Modal -->
-    <div id="restoreModal" class="fixed inset-0 bg-gray-900/50 backdrop-blur-sm overflow-y-auto h-full w-full hidden z-50">
-        <div class="relative top-20 mx-auto p-5 w-full max-w-md modal-content">
+    <div id="restoreModal" class="fixed inset-0 hidden z-50 flex items-center justify-center overflow-y-auto bg-gray-900/50 p-4 backdrop-blur-sm sm:p-6">
+        <div class="modal-content w-full max-w-md">
             <div class="bg-white rounded-2xl shadow-2xl overflow-hidden">
                 <div class="p-6">
                     <div class="text-center">
@@ -2071,39 +1906,264 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
         </div>
     </div>
 
-    <!-- Bulk Restore All Modal -->
-    <div id="bulkRestoreAllModal" class="fixed inset-0 bg-gray-900/50 backdrop-blur-sm overflow-y-auto h-full w-full hidden z-50">
-        <div class="relative top-20 mx-auto p-5 w-full max-w-md modal-content">
-            <div class="bg-white rounded-2xl shadow-2xl overflow-hidden">
-                <div class="p-6">
-                    <div class="text-center">
-                        <div class="mx-auto flex items-center justify-center h-20 w-20 rounded-full bg-gradient-to-r from-green-100 to-emerald-100 mb-4">
-                            <i class="fas fa-rotate-left text-green-700 text-4xl"></i>
+    <!-- Bulk Action Confirmation Modal -->
+    <div id="bulkActionConfirmModal" class="fixed inset-0 modal-overlay hidden z-50 flex items-center justify-center overflow-y-auto p-4 sm:p-6">
+        <div class="modal-content w-full max-w-2xl">
+            <div class="bg-white rounded-xl shadow-2xl overflow-hidden border border-gray-200">
+                <div id="bulkActionConfirmHeader" class="bg-blue-600 px-8 py-6">
+                    <div class="flex items-center justify-between">
+                        <div class="flex items-center gap-4">
+                            <div class="flex items-center justify-center h-14 w-14 rounded-full bg-white/10 backdrop-blur-sm">
+                                <i id="bulkActionHeaderIcon" class="fas fa-tasks text-white text-2xl"></i>
+                            </div>
+                            <div>
+                                <h3 id="bulkActionConfirmTitle" class="text-xl font-bold text-white">Confirm Bulk Action</h3>
+                                <p id="bulkActionConfirmSubtitle" class="text-blue-100 text-sm mt-1">Review the details before proceeding</p>
+                            </div>
                         </div>
-                        <h3 class="text-xl font-bold text-gray-900 mb-2">Restore Selected Requests</h3>
-                        <p class="text-gray-600 mb-6" id="bulkRestoreAllMessage">
+                        <button onclick="closeBulkActionConfirmModal()" class="text-white/80 hover:text-white transition-colors">
+                            <i class="fas fa-times text-xl"></i>
+                        </button>
+                    </div>
+                </div>
+                
+                <div class="p-8">
+                    <div class="text-center mb-6">
+                        <div id="bulkActionConfirmIconWrap" class="mx-auto flex items-center justify-center h-20 w-20 rounded-full mb-4 border-4">
+                            <i id="bulkActionConfirmIcon" class="fas text-3xl"></i>
+                        </div>
+                        <h4 id="bulkActionConfirmTitleText" class="text-lg font-semibold text-gray-900 mb-3">
+                            Bulk Status Update
+                        </h4>
+                        <p class="text-gray-600 text-sm max-w-md mx-auto" id="bulkActionConfirmMessage">
+                            Are you sure you want to proceed with this bulk action?
+                        </p>
+                    </div>
+                    
+                    <div class="space-y-4">
+                        <!-- Selected Items Count -->
+                        <div class="bg-gray-50 rounded-xl p-4 border border-gray-200">
+                            <div class="flex items-center gap-3">
+                                <div class="w-10 h-10 rounded-full bg-blue-100 flex items-center justify-center">
+                                    <i class="fas fa-check-square text-blue-600"></i>
+                                </div>
+                                <div>
+                                    <p class="text-sm font-semibold text-gray-700">Selected Items</p>
+                                    <p id="selectedItemsCount" class="text-2xl font-bold text-blue-600">0</p>
+                                </div>
+                            </div>
+                        </div>
+                        
+                        <!-- Selected Items List -->
+                        <div id="bulkSelectedList" class="bg-gray-50 rounded-xl p-4 border border-gray-200 max-h-48 overflow-auto hidden">
+                            <p class="text-sm font-semibold text-gray-700 mb-2 flex items-center gap-2">
+                                <i class="fas fa-list"></i>
+                                Selected Excuse Requests:
+                            </p>
+                            <div id="selectedItemsList" class="text-sm text-gray-600 space-y-1"></div>
+                        </div>
+                        
+                        <!-- Notice Area -->
+                        <div id="bulkActionConfirmNotice" class="rounded-xl p-5 border hidden">
+                            <div class="flex items-start gap-3">
+                                <i id="noticeIcon" class="fas fa-info-circle text-lg mt-0.5"></i>
+                                <div class="text-sm">
+                                    <p class="font-semibold mb-1" id="noticeTitle">Information</p>
+                                    <p id="noticeText" class="leading-relaxed"></p>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <!-- Action Buttons -->
+                    <div class="flex gap-4 pt-6 border-t border-gray-200 mt-6">
+                        <button type="button" 
+                                onclick="closeBulkActionConfirmModal()" 
+                                class="flex-1 px-6 py-4 border-2 border-gray-300 text-gray-700 rounded-xl hover:bg-gray-50 transition-colors font-semibold text-base flex items-center justify-center gap-2">
+                            <i class="fas fa-times"></i>
+                            Cancel
+                        </button>
+                        <button type="button" id="bulkActionConfirmBtn" 
+                                onclick="submitBulkActionConfirmation()" 
+                                class="flex-1 px-6 py-4 text-white rounded-xl transition-all duration-200 font-semibold text-base flex items-center justify-center gap-2 shadow-lg hover:shadow-xl">
+                            <i id="confirmBtnIcon" class="fas"></i>
+                            <span id="confirmBtnText">Confirm</span>
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Bulk Restore All Modal -->
+    <div id="bulkRestoreAllModal" class="fixed inset-0 modal-overlay hidden z-50 flex items-center justify-center overflow-y-auto p-4 sm:p-6">
+        <div class="modal-content w-full max-w-2xl">
+            <div class="bg-white rounded-xl shadow-2xl overflow-hidden border border-gray-200">
+                <div class="bg-gradient-to-r from-green-600 to-green-700 px-8 py-6">
+                    <div class="flex items-center justify-between">
+                        <div class="flex items-center gap-4">
+                            <div class="flex items-center justify-center h-14 w-14 rounded-full bg-white/10 backdrop-blur-sm">
+                                <i class="fas fa-undo-alt text-white text-2xl"></i>
+                            </div>
+                            <div>
+                                <h3 class="text-xl font-bold text-white">Restore Selected Requests</h3>
+                                <p class="text-green-100 text-sm mt-1">Restore items from trash</p>
+                            </div>
+                        </div>
+                        <button onclick="closeBulkRestoreAllModal()" class="text-white/80 hover:text-white transition-colors">
+                            <i class="fas fa-times text-xl"></i>
+                        </button>
+                    </div>
+                </div>
+                
+                <div class="p-8">
+                    <div class="text-center mb-6">
+                        <div class="mx-auto flex items-center justify-center h-20 w-20 rounded-full bg-green-50 mb-4 border-4 border-green-100">
+                            <i class="fas fa-folder-open text-green-600 text-3xl"></i>
+                        </div>
+                        <h4 class="text-lg font-semibold text-gray-900 mb-3">
+                            Confirm Bulk Restore
+                        </h4>
+                        <p class="text-gray-600 text-sm max-w-md mx-auto" id="bulkRestoreAllMessage">
                             Are you sure you want to restore the selected excuse requests from trash?
                         </p>
                     </div>
-
-                    <form id="bulkRestoreAllForm" method="POST" action="excuse_management.php?show_archived=1" class="space-y-4">
+                    
+                    <form id="bulkRestoreAllForm" method="POST" action="excuse_management.php?show_archived=1" class="space-y-6">
                         <input type="hidden" name="bulk_action" value="restore_all">
                         <div id="bulkRestoreAllIds"></div>
-
-                        <div class="bg-green-50 rounded-xl p-4 text-sm text-green-800">
-                            <i class="fas fa-circle-info mr-2"></i>
-                            Selected excuse requests will be returned to the active list.
+                        
+                        <!-- Selected Items List -->
+                        <div id="bulkRestoreSelectedList" class="bg-gray-50 rounded-xl p-4 border border-gray-200 max-h-48 overflow-auto hidden">
+                            <p class="text-sm font-semibold text-gray-700 mb-2 flex items-center gap-2">
+                                <i class="fas fa-list"></i>
+                                Selected Excuse Requests:
+                            </p>
+                            <div class="text-sm text-gray-600 space-y-1"></div>
                         </div>
-
-                        <div class="flex gap-3 pt-4">
-                            <button type="button" onclick="closeBulkRestoreAllModal()"
-                                    class="flex-1 px-4 py-3 border-2 border-gray-300 text-gray-700 rounded-xl hover:bg-gray-50 transition-all font-medium">
+                        
+                        <div class="bg-green-50 rounded-xl p-5 border border-green-200">
+                            <div class="flex items-start gap-3">
+                                <i class="fas fa-info-circle text-green-600 text-lg mt-0.5"></i>
+                                <div class="text-sm text-green-800">
+                                    <p class="font-semibold mb-2">What happens when you restore items?</p>
+                                    <ul class="space-y-2 list-disc list-inside text-green-700">
+                                        <li>Excuse requests will be moved back to the active list</li>
+                                        <li>Their original status will be preserved</li>
+                                        <li>All attachments and details will remain intact</li>
+                                        <li>Restored items will appear in the active excuses tab</li>
+                                    </ul>
+                                </div>
+                            </div>
+                        </div>
+                        
+                        <div class="flex gap-4 pt-6 border-t border-gray-200">
+                            <button type="button" 
+                                    onclick="closeBulkRestoreAllModal()" 
+                                    class="flex-1 px-6 py-4 border-2 border-gray-300 text-gray-700 rounded-xl hover:bg-gray-50 transition-colors font-semibold text-base flex items-center justify-center gap-2">
+                                <i class="fas fa-times"></i>
                                 Cancel
                             </button>
-                            <button type="submit"
-                                    class="flex-1 px-4 py-3 bg-gradient-to-r from-green-600 to-emerald-700 text-white rounded-xl hover:from-green-700 hover:to-emerald-800 transition-all font-medium shadow-lg">
-                                <i class="fas fa-undo mr-2"></i>
+                            <button type="submit" 
+                                    class="flex-1 px-6 py-4 bg-gradient-to-r from-green-600 to-green-700 text-white rounded-xl hover:from-green-700 hover:to-green-800 transition-all duration-200 font-semibold text-base flex items-center justify-center gap-2 shadow-lg hover:shadow-xl">
+                                <i class="fas fa-undo-alt"></i>
                                 Restore Selected
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Bulk Permanent Delete Modal -->
+    <div id="bulkPermanentDeleteModal" class="fixed inset-0 modal-overlay hidden z-50 flex items-center justify-center overflow-y-auto p-4 sm:p-6">
+        <div class="modal-content w-full max-w-2xl">
+            <div class="bg-white rounded-xl shadow-2xl overflow-hidden border border-gray-200">
+                <div class="bg-gradient-to-r from-red-600 to-red-700 px-8 py-6">
+                    <div class="flex items-center justify-between">
+                        <div class="flex items-center gap-4">
+                            <div class="flex items-center justify-center h-14 w-14 rounded-full bg-white/10 backdrop-blur-sm">
+                                <i class="fas fa-exclamation-triangle text-white text-2xl"></i>
+                            </div>
+                            <div>
+                                <h3 class="text-xl font-bold text-white">Permanently Delete</h3>
+                                <p class="text-red-100 text-sm mt-1">This action cannot be undone</p>
+                            </div>
+                        </div>
+                        <button onclick="closeBulkPermanentDeleteModal()" class="text-white/80 hover:text-white transition-colors">
+                            <i class="fas fa-times text-xl"></i>
+                        </button>
+                    </div>
+                </div>
+                
+                <div class="p-8">
+                    <div class="text-center mb-6">
+                        <div class="mx-auto flex items-center justify-center h-20 w-20 rounded-full bg-red-50 mb-4 border-4 border-red-100">
+                            <i class="fas fa-trash-alt text-red-600 text-3xl"></i>
+                        </div>
+                        <h4 class="text-lg font-semibold text-gray-900 mb-3 text-red-600">
+                            ⚠️ WARNING: IRREVERSIBLE ACTION ⚠️
+                        </h4>
+                        <p class="text-gray-600 text-sm max-w-md mx-auto" id="bulkPermanentDeleteMessage">
+                            Are you sure you want to permanently delete the selected excuse requests?
+                        </p>
+                    </div>
+                    
+                    <div class="space-y-4">
+                        <!-- Selected Items List -->
+                        <div id="bulkPermanentDeleteSelectedList" class="bg-gray-50 rounded-xl p-4 border border-gray-200 max-h-48 overflow-auto hidden">
+                            <p class="text-sm font-semibold text-gray-700 mb-2 flex items-center gap-2">
+                                <i class="fas fa-list"></i>
+                                Selected Excuse Requests:
+                            </p>
+                            <div class="text-sm text-gray-600 space-y-1"></div>
+                        </div>
+                        
+                        <div class="bg-red-100 rounded-xl p-5 border border-red-300">
+                            <div class="flex items-start gap-3">
+                                <i class="fas fa-ban text-red-600 text-lg mt-0.5"></i>
+                                <div class="text-sm text-red-800">
+                                    <p class="font-semibold mb-2">⚠️ Permanent Deletion Warning ⚠️</p>
+                                    <ul class="space-y-2 list-disc list-inside text-red-700">
+                                        <li><span class="font-bold">All excuse request data will be permanently erased</span></li>
+                                        <li>Any attached files will be deleted from the server</li>
+                                        <li>Related attendance records may be affected</li>
+                                        <li><span class="font-bold uppercase">This action cannot be reversed</span></li>
+                                        <li>Deleted requests cannot be recovered</li>
+                                    </ul>
+                                </div>
+                            </div>
+                        </div>
+                        
+                        <!-- Confirmation Checkbox -->
+                        <div class="flex items-start gap-3 p-4 bg-gray-50 rounded-xl border border-gray-200">
+                            <input type="checkbox" id="confirmPermanentDeleteCheck" class="mt-1 w-5 h-5 rounded border-gray-300 text-red-600 focus:ring-red-500">
+                            <label for="confirmPermanentDeleteCheck" class="text-sm text-gray-700 leading-relaxed">
+                                I understand that this action is <span class="font-bold text-red-600">permanent and irreversible</span>. The selected excuse requests and all associated data will be <span class="font-bold">permanently deleted</span> from the system.
+                            </label>
+                        </div>
+                    </div>
+                    
+                    <form id="bulkPermanentDeleteForm" method="POST" action="excuse_management.php?show_archived=1" class="space-y-4">
+                        <input type="hidden" name="bulk_action" value="delete">
+                        <input type="hidden" name="permanent_delete" value="1">
+                        <div id="bulkPermanentDeleteIds"></div>
+                        
+                        <div class="flex gap-4 pt-6 border-t border-gray-200 mt-6">
+                            <button type="button" 
+                                    onclick="closeBulkPermanentDeleteModal()" 
+                                    class="flex-1 px-6 py-4 border-2 border-gray-300 text-gray-700 rounded-xl hover:bg-gray-50 transition-colors font-semibold text-base flex items-center justify-center gap-2">
+                                <i class="fas fa-times"></i>
+                                Cancel
+                            </button>
+                            <button type="button" 
+                                    id="confirmPermanentDeleteBtn"
+                                    onclick="submitBulkPermanentDelete()" 
+                                    class="flex-1 px-6 py-4 bg-gradient-to-r from-red-600 to-red-700 text-white rounded-xl hover:from-red-700 hover:to-red-800 transition-all duration-200 font-semibold text-base flex items-center justify-center gap-2 shadow-lg hover:shadow-xl opacity-50 cursor-not-allowed" 
+                                    disabled>
+                                <i class="fas fa-trash-alt"></i>
+                                Yes, Delete Permanently
                             </button>
                         </div>
                     </form>
@@ -2113,26 +2173,29 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
     </div>
     
     <!-- View Details Modal -->
-    <div id="detailsModal" class="fixed inset-0 bg-gray-900/50 backdrop-blur-sm overflow-y-auto h-full w-full hidden z-50">
-        <div class="relative top-20 mx-auto p-5 w-full max-w-3xl modal-content">
-            <div class="bg-white rounded-2xl shadow-2xl overflow-hidden">
-                <div class="bg-gradient-to-r from-[#1e3a5f] to-[#2d5a7a] px-6 py-5">
-                    <div class="flex items-center justify-between">
-                        <h3 class="text-xl font-bold text-white flex items-center gap-2">
-                            <i class="fas fa-file-alt"></i>
-                            Excuse Request Details
-                        </h3>
-                        <button onclick="closeDetailsModal()" class="text-white/80 hover:text-white">
-                            <i class="fas fa-times text-xl"></i>
-                        </button>
+    <div id="detailsModal" class="fixed inset-0 hidden z-50 bg-slate-900/50 backdrop-blur-[2px]">
+        <div class="flex min-h-full items-center justify-center p-4 sm:p-6 lg:p-8">
+            <div class="modal-content w-full max-w-5xl">
+                <div class="flex max-h-[90vh] flex-col overflow-hidden rounded-2xl bg-white shadow-xl ring-1 ring-slate-200">
+                    <div class="border-b border-slate-200 px-6 py-5 sm:px-8">
+                        <div class="flex items-start justify-between gap-4">
+                            <div>
+                                <p class="text-xs font-semibold uppercase tracking-[0.18em] text-slate-400">Excuse Management</p>
+                                <h3 class="mt-2 text-2xl font-semibold text-slate-900">Excuse Request Details</h3>
+                                <p class="mt-1 text-sm text-slate-500">Review submitted details, remarks, and supporting files.</p>
+                            </div>
+                            <button onclick="closeDetailsModal()" class="inline-flex h-10 w-10 items-center justify-center rounded-full border border-slate-200 text-slate-500 transition hover:border-slate-300 hover:bg-slate-50 hover:text-slate-700">
+                                <i class="fas fa-times"></i>
+                            </button>
+                        </div>
                     </div>
-                </div>
-                
-                <div class="p-6" id="detailsContent">
-                    <!-- Content will be loaded dynamically -->
-                    <div class="text-center py-8">
-                        <i class="fas fa-spinner fa-spin text-3xl text-gray-400"></i>
-                        <p class="text-gray-500 mt-2">Loading details...</p>
+                    
+                    <div class="overflow-y-auto px-6 py-6 sm:px-8 sm:py-7" id="detailsContent">
+                        <!-- Content will be loaded dynamically -->
+                        <div class="py-12 text-center">
+                            <i class="fas fa-spinner fa-spin text-4xl text-slate-400"></i>
+                            <p class="mt-4 text-sm text-slate-500">Loading excuse request details...</p>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -2140,8 +2203,8 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
     </div>
     
     <!-- Attachment Preview Modal -->
-    <div id="attachmentModal" class="fixed inset-0 bg-gray-900/75 backdrop-blur-sm overflow-y-auto h-full w-full hidden z-50">
-        <div class="relative top-10 mx-auto p-5 w-full max-w-4xl modal-content">
+    <div id="attachmentModal" class="fixed inset-0 hidden z-50 flex items-center justify-center overflow-y-auto bg-gray-900/75 p-4 backdrop-blur-sm sm:p-6">
+        <div class="modal-content w-full max-w-4xl">
             <div class="bg-white rounded-2xl shadow-2xl overflow-hidden">
                 <div class="bg-gray-50 px-6 py-4 border-b border-gray-200 flex items-center justify-between">
                     <h3 class="text-lg font-semibold text-gray-900 flex items-center gap-2">
@@ -2169,8 +2232,8 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
     </div>
 
     <!-- Multiple Attachments View Modal -->
-    <div id="multipleAttachmentsModal" class="fixed inset-0 bg-gray-900/75 backdrop-blur-sm overflow-y-auto h-full w-full hidden z-50">
-        <div class="relative top-10 mx-auto p-5 w-full max-w-4xl modal-content">
+    <div id="multipleAttachmentsModal" class="fixed inset-0 hidden z-50 flex items-center justify-center overflow-y-auto bg-gray-900/75 p-4 backdrop-blur-sm sm:p-6">
+        <div class="modal-content w-full max-w-4xl">
             <div class="bg-white rounded-2xl shadow-2xl overflow-hidden">
                 <div class="bg-gray-50 px-6 py-4 border-b border-gray-200 flex items-center justify-between">
                     <h3 class="text-lg font-semibold text-gray-900 flex items-center gap-2">
@@ -2200,6 +2263,9 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
         let currentDeleteId = '';
         let currentDeleteName = '';
         let currentDeletePermanent = false;
+        let currentBulkActionType = '';
+        let currentBulkActionIds = [];
+        let currentStatusSelect = null;
         
         // Apply filters
         function applyFilters() {
@@ -2209,62 +2275,6 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
         // Reset all filters
         function resetAllFilters() {
             window.location.href = 'excuse_management.php';
-        }
-        
-        // Show active filters
-        function updateActiveFilters() {
-            const params = new URLSearchParams(window.location.search);
-            const container = document.getElementById('activeFilters');
-            let count = 0;
-            
-            if (!container) return;
-            
-            container.innerHTML = '';
-            
-            if (params.has('search')) {
-                container.innerHTML += `<span class="filter-tag"><i class="fas fa-search"></i> Search: ${params.get('search')} <button onclick="removeFilter('search')"><i class="fas fa-times ml-1"></i></button></span>`;
-                count++;
-            }
-            if (params.has('platoon')) {
-                container.innerHTML += `<span class="filter-tag"><i class="fas fa-flag"></i> Platoon ${params.get('platoon')} <button onclick="removeFilter('platoon')"><i class="fas fa-times ml-1"></i></button></span>`;
-                count++;
-            }
-            if (params.has('company')) {
-                container.innerHTML += `<span class="filter-tag"><i class="fas fa-building"></i> ${params.get('company')} Co. <button onclick="removeFilter('company')"><i class="fas fa-times ml-1"></i></button></span>`;
-                count++;
-            }
-            if (params.has('course')) {
-                container.innerHTML += `<span class="filter-tag"><i class="fas fa-graduation-cap"></i> ${params.get('course')} <button onclick="removeFilter('course')"><i class="fas fa-times ml-1"></i></button></span>`;
-                count++;
-            }
-            if (params.has('event_id')) {
-                container.innerHTML += `<span class="filter-tag"><i class="fas fa-calendar-alt"></i> Event selected <button onclick="removeFilter('event_id')"><i class="fas fa-times ml-1"></i></button></span>`;
-                count++;
-            }
-            if (params.has('status')) {
-                container.innerHTML += `<span class="filter-tag"><i class="fas fa-circle"></i> ${params.get('status')} <button onclick="removeFilter('status')"><i class="fas fa-times ml-1"></i></button></span>`;
-                count++;
-            }
-            if (params.has('date_from') || params.has('date_to')) {
-                let dateRange = '';
-                if (params.has('date_from')) dateRange += params.get('date_from');
-                if (params.has('date_to')) dateRange += ` to ${params.get('date_to')}`;
-                container.innerHTML += `<span class="filter-tag"><i class="fas fa-calendar"></i> ${dateRange} <button onclick="removeFilter('date_from'); removeFilter('date_to')"><i class="fas fa-times ml-1"></i></button></span>`;
-                count++;
-            }
-            if (params.has('attachment')) {
-                container.innerHTML += `<span class="filter-tag"><i class="fas fa-paperclip"></i> ${params.get('attachment')} attachments <button onclick="removeFilter('attachment')"><i class="fas fa-times ml-1"></i></button></span>`;
-                count++;
-            }
-            
-            document.getElementById('activeFilterCount').textContent = count;
-        }
-        
-        // Remove specific filter
-        function removeFilter(filterName) {
-            let params = new URLSearchParams(window.location.search);
-            params.delete(filterName);
-            window.location.href = 'excuse_management.php?' + params.toString();
         }
         
         // Toast notification
@@ -2321,8 +2331,7 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
         }
         
         // Modal functions for status update
-        function showStatusUpdateModal(newStatus, id, name, eventId) {
-            const selectElement = event.target;
+        function showStatusUpdateModal(newStatus, id, name, eventId, selectElement = null) {
             const currentStatus = selectElement ? selectElement.dataset.currentStatus : '';
             
             if (newStatus === currentStatus) {
@@ -2330,35 +2339,146 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
                 if (selectElement) selectElement.value = currentStatus;
                 return;
             }
+
+            currentStatusSelect = selectElement;
             
             document.getElementById('statusExcuseId').value = id;
             document.getElementById('statusValue').value = newStatus;
             
             const statusCapitalized = newStatus.charAt(0).toUpperCase() + newStatus.slice(1);
-            document.getElementById('statusModalTitle').textContent = `Update Status to ${statusCapitalized}`;
-            document.getElementById('statusModalMessage').innerHTML = `Are you sure you want to update the status for <span class="font-bold">${name}</span> to <span class="font-bold">${statusCapitalized}</span>?`;
-            
-            const statusInfo = document.getElementById('statusInfoText');
+            const currentStatusCapitalized = currentStatus
+                ? currentStatus.charAt(0).toUpperCase() + currentStatus.slice(1)
+                : 'Pending';
+            const safeName = escapeHtml(name);
+            const statusModalHeader = document.getElementById('statusModalHeader');
+            const statusModalHeaderIcon = document.getElementById('statusModalHeaderIcon');
+            const statusModalSubtitle = document.getElementById('statusModalSubtitle');
+            const statusModalTitleText = document.getElementById('statusModalTitleText');
+            const statusModalIconWrap = document.getElementById('statusModalIconWrap');
+            const statusModalIcon = document.getElementById('statusModalIcon');
+            const statusCadetName = document.getElementById('statusCadetName');
+            const statusTargetIconWrap = document.getElementById('statusTargetIconWrap');
+            const statusTargetIcon = document.getElementById('statusTargetIcon');
+            const statusTargetLabel = document.getElementById('statusTargetLabel');
+            const statusCurrentLabel = document.getElementById('statusCurrentLabel');
+            const statusInfoBox = document.getElementById('statusInfo');
+            const statusInfoIcon = document.getElementById('statusInfoIcon');
+            const statusInfoTitle = document.getElementById('statusInfoTitle');
+            const statusInfoText = document.getElementById('statusInfoText');
             const attendanceNotice = document.getElementById('attendanceNotice');
+            const attendanceNoticeIcon = document.getElementById('attendanceNoticeIcon');
+            const attendanceNoticeTitle = document.getElementById('attendanceNoticeTitle');
             const attendanceNoticeText = document.getElementById('attendanceNoticeText');
-            
-            if (newStatus === 'approved') {
-                statusInfo.textContent = 'Approved excuses will be marked as resolved and the cadet will be notified.';
-                document.getElementById('statusConfirmBtn').className = 'flex-1 px-4 py-3 bg-gradient-to-r from-green-500 to-green-600 text-white rounded-xl hover:from-green-600 hover:to-green-700 transition-all font-medium shadow-lg';
-                
-                if (eventId && eventId !== '' && eventId !== '0' && eventId !== 'null') {
-                    attendanceNotice.classList.remove('hidden');
-                    attendanceNoticeText.textContent = 'Note: Approving this excuse will automatically mark attendance as excused for the associated event.';
-                } else {
-                    attendanceNotice.classList.add('hidden');
+            const statusConfirmBtn = document.getElementById('statusConfirmBtn');
+            const statusConfirmBtnIcon = document.getElementById('statusConfirmBtnIcon');
+            const statusConfirmBtnText = document.getElementById('statusConfirmBtnText');
+
+            const statusConfig = {
+                approved: {
+                    showInfo: false,
+                    headerClass: 'bg-emerald-600 px-8 py-6',
+                    subtitleClass: 'text-emerald-100 text-sm mt-1',
+                    title: 'Approve Excuse Request',
+                    subtitle: 'Review the approval details before proceeding',
+                    titleText: 'Approval Confirmation',
+                    message: `Are you sure you want to approve <span class="font-semibold text-gray-900">${safeName}</span>'s excuse request?`,
+                    iconWrapClass: 'mx-auto flex items-center justify-center h-20 w-20 rounded-full mb-4 border-4 bg-emerald-50 border-emerald-100',
+                    iconClass: 'fas fa-check-circle text-emerald-600 text-3xl',
+                    headerIconClass: 'fas fa-check-circle text-white text-2xl',
+                    targetWrapClass: 'w-10 h-10 rounded-full bg-emerald-100 flex items-center justify-center',
+                    targetIconClass: 'fas fa-check-circle text-emerald-600',
+                    targetLabelClass: 'text-2xl font-bold text-emerald-600',
+                    infoClass: 'rounded-xl p-5 border bg-emerald-50 border-emerald-200',
+                    infoIconClass: 'fas fa-check-circle text-emerald-600 text-lg mt-0.5',
+                    infoTitle: 'Approval Information',
+                    infoText: 'Approved excuses are marked as resolved, locked from further edits, and the cadet will be notified.',
+                    confirmBtnClass: 'flex-1 px-6 py-4 bg-gradient-to-r from-emerald-600 to-green-700 text-white rounded-xl hover:from-emerald-700 hover:to-green-800 transition-all duration-200 font-semibold text-base flex items-center justify-center gap-2 shadow-lg hover:shadow-xl',
+                    confirmBtnIconClass: 'fas fa-check-circle',
+                    confirmBtnText: 'Approve Request'
+                },
+                denied: {
+                    showInfo: true,
+                    headerClass: 'bg-rose-600 px-8 py-6',
+                    subtitleClass: 'text-rose-100 text-sm mt-1',
+                    title: 'Deny Excuse Request',
+                    subtitle: 'Review the denial details before proceeding',
+                    titleText: 'Denial Confirmation',
+                    message: `Are you sure you want to deny <span class="font-semibold text-gray-900">${safeName}</span>'s excuse request?`,
+                    iconWrapClass: 'mx-auto flex items-center justify-center h-20 w-20 rounded-full mb-4 border-4 bg-rose-50 border-rose-100',
+                    iconClass: 'fas fa-ban text-rose-600 text-3xl',
+                    headerIconClass: 'fas fa-ban text-white text-2xl',
+                    targetWrapClass: 'w-10 h-10 rounded-full bg-rose-100 flex items-center justify-center',
+                    targetIconClass: 'fas fa-ban text-rose-600',
+                    targetLabelClass: 'text-2xl font-bold text-rose-600',
+                    infoClass: 'rounded-xl p-5 border bg-rose-50 border-rose-200',
+                    infoIconClass: 'fas fa-info-circle text-rose-600 text-lg mt-0.5',
+                    infoTitle: 'Denial Information',
+                    infoText: 'Please add a clear reason for denial so the cadet understands why the request was not approved.',
+                    confirmBtnClass: 'flex-1 px-6 py-4 bg-gradient-to-r from-rose-600 to-red-700 text-white rounded-xl hover:from-rose-700 hover:to-red-800 transition-all duration-200 font-semibold text-base flex items-center justify-center gap-2 shadow-lg hover:shadow-xl',
+                    confirmBtnIconClass: 'fas fa-ban',
+                    confirmBtnText: 'Deny Request'
+                },
+                pending: {
+                    showInfo: true,
+                    headerClass: 'bg-amber-500 px-8 py-6',
+                    subtitleClass: 'text-amber-100 text-sm mt-1',
+                    title: 'Return Request to Pending',
+                    subtitle: 'Send this excuse request back to the review queue',
+                    titleText: 'Pending Status Confirmation',
+                    message: `Are you sure you want to move <span class="font-semibold text-gray-900">${safeName}</span>'s excuse request back to pending review?`,
+                    iconWrapClass: 'mx-auto flex items-center justify-center h-20 w-20 rounded-full mb-4 border-4 bg-amber-50 border-amber-100',
+                    iconClass: 'fas fa-clock text-amber-600 text-3xl',
+                    headerIconClass: 'fas fa-clock text-white text-2xl',
+                    targetWrapClass: 'w-10 h-10 rounded-full bg-amber-100 flex items-center justify-center',
+                    targetIconClass: 'fas fa-clock text-amber-600',
+                    targetLabelClass: 'text-2xl font-bold text-amber-600',
+                    infoClass: 'rounded-xl p-5 border bg-amber-50 border-amber-200',
+                    infoIconClass: 'fas fa-clock text-amber-600 text-lg mt-0.5',
+                    infoTitle: 'Pending Information',
+                    infoText: 'Returning a request to pending places it back in the review queue so it can be assessed again later.',
+                    confirmBtnClass: 'flex-1 px-6 py-4 bg-gradient-to-r from-amber-500 to-yellow-600 text-white rounded-xl hover:from-amber-600 hover:to-yellow-700 transition-all duration-200 font-semibold text-base flex items-center justify-center gap-2 shadow-lg hover:shadow-xl',
+                    confirmBtnIconClass: 'fas fa-clock',
+                    confirmBtnText: 'Mark as Pending'
                 }
-            } else if (newStatus === 'denied') {
-                statusInfo.textContent = 'Please provide a reason for denial. The cadet will be notified with your remarks.';
-                document.getElementById('statusConfirmBtn').className = 'flex-1 px-4 py-3 bg-gradient-to-r from-red-500 to-red-600 text-white rounded-xl hover:from-red-600 hover:to-red-700 transition-all font-medium shadow-lg';
-                attendanceNotice.classList.add('hidden');
+            };
+
+            const config = statusConfig[newStatus] || statusConfig.pending;
+
+            document.getElementById('statusModalTitle').textContent = config.title;
+            document.getElementById('statusModalMessage').innerHTML = config.message;
+            statusModalHeader.className = config.headerClass;
+            statusModalHeaderIcon.className = config.headerIconClass;
+            statusModalSubtitle.className = config.subtitleClass;
+            statusModalSubtitle.textContent = config.subtitle;
+            statusModalTitleText.textContent = config.titleText;
+            statusModalIconWrap.className = config.iconWrapClass;
+            statusModalIcon.className = config.iconClass;
+            statusCadetName.textContent = name;
+            statusTargetIconWrap.className = config.targetWrapClass;
+            statusTargetIcon.className = config.targetIconClass;
+            statusTargetLabel.className = config.targetLabelClass;
+            statusTargetLabel.textContent = statusCapitalized;
+            statusCurrentLabel.textContent = currentStatusCapitalized;
+            statusInfoBox.className = config.infoClass;
+            statusInfoIcon.className = config.infoIconClass;
+            statusInfoTitle.textContent = config.infoTitle;
+            statusInfoText.textContent = config.infoText;
+            if (config.showInfo === false) {
+                statusInfoBox.classList.add('hidden');
             } else {
-                statusInfo.textContent = 'The status will be updated and the cadet will be notified.';
-                document.getElementById('statusConfirmBtn').className = 'flex-1 px-4 py-3 bg-gradient-to-r from-yellow-500 to-yellow-600 text-white rounded-xl hover:from-yellow-600 hover:to-yellow-700 transition-all font-medium shadow-lg';
+                statusInfoBox.classList.remove('hidden');
+            }
+            statusConfirmBtn.className = config.confirmBtnClass;
+            statusConfirmBtnIcon.className = config.confirmBtnIconClass;
+            statusConfirmBtnText.textContent = config.confirmBtnText;
+
+            if (newStatus === 'approved' && eventId && eventId !== '' && eventId !== '0' && eventId !== 'null') {
+                attendanceNotice.className = 'rounded-xl p-5 border bg-emerald-50 border-emerald-200';
+                attendanceNotice.classList.remove('hidden');
+                attendanceNoticeIcon.className = 'fas fa-calendar-check text-emerald-600 text-lg mt-0.5';
+                attendanceNoticeTitle.textContent = 'Attendance Update';
+                attendanceNoticeText.textContent = 'Approving this excuse will automatically mark attendance as excused for the associated event.';
+            } else {
                 attendanceNotice.classList.add('hidden');
             }
             
@@ -2370,6 +2490,10 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
             document.getElementById('statusUpdateModal').classList.add('hidden');
             document.getElementById('statusUpdateForm').reset();
             document.getElementById('attendanceNotice').classList.add('hidden');
+            if (currentStatusSelect) {
+                currentStatusSelect.value = currentStatusSelect.dataset.currentStatus || '';
+                currentStatusSelect = null;
+            }
         }
         
         // Modal functions for delete
@@ -2413,8 +2537,414 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
             document.getElementById('restoreModal').classList.add('hidden');
             document.getElementById('restoreForm').reset();
         }
+
+        function getSelectedExcuseIds() {
+            return Array.from(document.querySelectorAll('.row-checkbox:checked:not(:disabled)')).map(cb => cb.value);
+        }
+
+        function getSelectedExcuseNames() {
+            const names = [];
+            document.querySelectorAll('.row-checkbox:checked:not(:disabled)').forEach(cb => {
+                const row = cb.closest('tr');
+                if (row) {
+                    const nameCell = row.querySelector('td:first-child .font-semibold');
+                    if (nameCell) {
+                        names.push(nameCell.textContent.trim());
+                    }
+                }
+            });
+            return names;
+        }
+
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
+
+        function formatSelectedExcuseText(count) {
+            return count === 1 ? '1 selected excuse request' : `${count} selected excuse requests`;
+        }
+
+        function updateSelectedCount() {
+            let count = 0;
+            document.querySelectorAll('.row-checkbox:not(:disabled)').forEach(cb => {
+                if (cb.checked) {
+                    count++;
+                }
+            });
+
+            document.getElementById('selectedCount').textContent = count + ' selected';
+            
+            // Update buttons based on view
+            const isArchived = <?php echo json_encode($show_archived); ?>;
+            
+            if (!isArchived) {
+                // Active view buttons
+                const approveBtn = document.getElementById('bulkApproveBtn');
+                const denyBtn = document.getElementById('bulkDenyBtn');
+                const trashBtn = document.getElementById('bulkTrashBtn');
+                
+                if (approveBtn) approveBtn.disabled = count === 0;
+                if (denyBtn) denyBtn.disabled = count === 0;
+                if (trashBtn) trashBtn.disabled = count === 0;
+            } else {
+                // Trash view buttons
+                const restoreBtn = document.getElementById('bulkRestoreBtn');
+                const permanentDeleteBtn = document.getElementById('bulkPermanentDeleteBtn');
+                
+                if (restoreBtn) restoreBtn.disabled = count === 0;
+                if (permanentDeleteBtn) permanentDeleteBtn.disabled = count === 0;
+            }
+        }
+
+        function showBulkActionConfirmModal(actionType) {
+            const selected = getSelectedExcuseIds();
+            if (selected.length === 0) {
+                showToast('Please select at least one item', 'warning');
+                return;
+            }
+
+            currentBulkActionType = actionType;
+            currentBulkActionIds = selected;
+
+            const count = selected.length;
+            const modal = document.getElementById('bulkActionConfirmModal');
+            const header = document.getElementById('bulkActionConfirmHeader');
+            const title = document.getElementById('bulkActionConfirmTitle');
+            const subtitle = document.getElementById('bulkActionConfirmSubtitle');
+            const titleText = document.getElementById('bulkActionConfirmTitleText');
+            const message = document.getElementById('bulkActionConfirmMessage');
+            const notice = document.getElementById('bulkActionConfirmNotice');
+            const noticeTitle = document.getElementById('noticeTitle');
+            const noticeText = document.getElementById('noticeText');
+            const iconWrap = document.getElementById('bulkActionConfirmIconWrap');
+            const icon = document.getElementById('bulkActionConfirmIcon');
+            const headerIcon = document.getElementById('bulkActionHeaderIcon');
+            const confirmBtn = document.getElementById('bulkActionConfirmBtn');
+            const confirmBtnIcon = document.getElementById('confirmBtnIcon');
+            const confirmBtnText = document.getElementById('confirmBtnText');
+            const selectedCountSpan = document.getElementById('selectedItemsCount');
+            const selectedListDiv = document.getElementById('bulkSelectedList');
+            const selectedListContent = document.getElementById('selectedItemsList');
+            
+            selectedCountSpan.textContent = count;
+            
+            // Populate selected items list
+            if (selected.length > 0) {
+                selectedListDiv.classList.remove('hidden');
+                const names = getSelectedExcuseNames();
+                let listHtml = '';
+                const maxShow = 10;
+                const shown = names.slice(0, maxShow);
+                const moreCount = names.length - shown.length;
+                
+                shown.forEach((name, idx) => {
+                    listHtml += `<div class="flex items-center gap-2 py-1 border-b border-gray-100 last:border-0">
+                        <span class="w-6 h-6 rounded-full bg-blue-100 flex items-center justify-center text-xs font-bold text-blue-600">${idx + 1}</span>
+                        <span class="font-medium">${escapeHtml(name)}</span>
+                    </div>`;
+                });
+                
+                if (moreCount > 0) {
+                    listHtml += `<div class="text-gray-500 text-xs pt-1">and ${moreCount} more...</div>`;
+                }
+                
+                selectedListContent.innerHTML = listHtml;
+            }
+
+            if (actionType === 'approve') {
+                header.className = 'bg-emerald-600 px-8 py-6';
+                title.textContent = 'Approve Selected Requests';
+                subtitle.textContent = 'Approve multiple excuse requests at once';
+                subtitle.className = 'text-emerald-100 text-sm mt-1';
+                titleText.textContent = 'Bulk Approval Confirmation';
+                message.textContent = `Are you sure you want to approve ${count} selected excuse request${count > 1 ? 's' : ''}?`;
+                
+                notice.classList.remove('hidden');
+                notice.classList.remove('bg-red-50', 'bg-amber-50', 'border-red-200', 'border-amber-200');
+                notice.classList.add('bg-emerald-50', 'border-emerald-200');
+                noticeTitle.innerHTML = '<i class="fas fa-check-circle mr-2"></i>Approval Information';
+                noticeText.innerHTML = 'Approved excuses will be marked as resolved. If associated with an event, attendance will be automatically marked as excused.';
+                
+                iconWrap.className = 'mx-auto flex items-center justify-center h-20 w-20 rounded-full bg-emerald-50 border-4 border-emerald-100';
+                icon.className = 'fas fa-check-circle text-emerald-600 text-3xl';
+                headerIcon.className = 'fas fa-check-circle text-white text-2xl';
+                
+                confirmBtn.className = 'flex-1 px-6 py-4 bg-gradient-to-r from-emerald-600 to-green-700 text-white rounded-xl hover:from-emerald-700 hover:to-green-800 transition-all duration-200 font-semibold text-base flex items-center justify-center gap-2 shadow-lg hover:shadow-xl';
+                confirmBtnIcon.className = 'fas fa-check-circle';
+                confirmBtnText.textContent = 'Approve Selected';
+                
+            } else if (actionType === 'deny') {
+                header.className = 'bg-rose-600 px-8 py-6';
+                title.textContent = 'Deny Selected Requests';
+                subtitle.textContent = 'Deny multiple excuse requests at once';
+                subtitle.className = 'text-rose-100 text-sm mt-1';
+                titleText.textContent = 'Bulk Denial Confirmation';
+                message.textContent = `Are you sure you want to deny ${count} selected excuse request${count > 1 ? 's' : ''}?`;
+                
+                notice.classList.remove('hidden');
+                notice.classList.remove('bg-emerald-50', 'bg-amber-50', 'border-emerald-200', 'border-amber-200');
+                notice.classList.add('bg-rose-50', 'border-rose-200');
+                noticeTitle.innerHTML = '<i class="fas fa-ban mr-2"></i>Denial Information';
+                noticeText.innerHTML = 'Denied requests will stay in the records with their updated review status. Provide a reason for denial to inform cadets.';
+                
+                iconWrap.className = 'mx-auto flex items-center justify-center h-20 w-20 rounded-full bg-rose-50 border-4 border-rose-100';
+                icon.className = 'fas fa-ban text-rose-600 text-3xl';
+                headerIcon.className = 'fas fa-ban text-white text-2xl';
+                
+                confirmBtn.className = 'flex-1 px-6 py-4 bg-gradient-to-r from-rose-600 to-red-700 text-white rounded-xl hover:from-rose-700 hover:to-red-800 transition-all duration-200 font-semibold text-base flex items-center justify-center gap-2 shadow-lg hover:shadow-xl';
+                confirmBtnIcon.className = 'fas fa-ban';
+                confirmBtnText.textContent = 'Deny Selected';
+                
+            } else if (actionType === 'trash') {
+                header.className = 'bg-slate-700 px-8 py-6';
+                title.textContent = 'Move to Trash';
+                subtitle.textContent = 'Move selected items to trash';
+                subtitle.className = 'text-slate-200 text-sm mt-1';
+                titleText.textContent = 'Confirm Move to Trash';
+                message.textContent = `Are you sure you want to move ${count} selected excuse request${count > 1 ? 's' : ''} to trash?`;
+                
+                notice.classList.remove('hidden');
+                notice.classList.remove('bg-emerald-50', 'bg-rose-50', 'border-emerald-200', 'border-rose-200');
+                notice.classList.add('bg-amber-50', 'border-amber-200');
+                noticeTitle.innerHTML = '<i class="fas fa-trash-alt mr-2"></i>Trash Information';
+                noticeText.innerHTML = 'Items moved to trash can be restored later from the Trash tab. You can also permanently delete them from trash.';
+                
+                iconWrap.className = 'mx-auto flex items-center justify-center h-20 w-20 rounded-full bg-amber-50 border-4 border-amber-100';
+                icon.className = 'fas fa-trash-alt text-amber-600 text-3xl';
+                headerIcon.className = 'fas fa-trash-alt text-white text-2xl';
+                
+                confirmBtn.className = 'flex-1 px-6 py-4 bg-gradient-to-r from-slate-700 to-slate-800 text-white rounded-xl hover:from-slate-800 hover:to-slate-900 transition-all duration-200 font-semibold text-base flex items-center justify-center gap-2 shadow-lg hover:shadow-xl';
+                confirmBtnIcon.className = 'fas fa-trash-alt';
+                confirmBtnText.textContent = 'Move to Trash';
+            }
+
+            modal.classList.remove('hidden');
+        }
+
+        function closeBulkActionConfirmModal() {
+            document.getElementById('bulkActionConfirmModal').classList.add('hidden');
+            currentBulkActionType = '';
+            currentBulkActionIds = [];
+        }
+
+        function submitBulkActionConfirmation() {
+            if (!currentBulkActionIds.length) {
+                closeBulkActionConfirmModal();
+                showToast('Please select at least one item', 'warning');
+                return;
+            }
+
+            if (currentBulkActionType === 'approve') {
+                bulkUpdateStatus(currentBulkActionIds, 'approved');
+            } else if (currentBulkActionType === 'deny') {
+                bulkUpdateStatus(currentBulkActionIds, 'denied');
+            } else if (currentBulkActionType === 'trash') {
+                bulkDelete(currentBulkActionIds, false);
+            }
+            
+            closeBulkActionConfirmModal();
+        }
+
+        function showBulkRestoreAllModal() {
+            const selected = getSelectedExcuseIds();
+            if (selected.length === 0) {
+                showToast('Please select at least one item to restore', 'warning');
+                return;
+            }
+            
+            const modal = document.getElementById('bulkRestoreAllModal');
+            const message = document.getElementById('bulkRestoreAllMessage');
+            const idsContainer = document.getElementById('bulkRestoreAllIds');
+            const selectedList = document.getElementById('bulkRestoreSelectedList');
+            const selectedListContent = selectedList.querySelector('div:last-child');
+            
+            // Clear previous hidden inputs
+            idsContainer.innerHTML = '';
+            
+            // Create hidden inputs for each selected ID
+            selected.forEach((id, index) => {
+                const idInput = document.createElement('input');
+                idInput.type = 'hidden';
+                idInput.name = `excuse_ids[${index}]`;
+                idInput.value = id;
+                idsContainer.appendChild(idInput);
+            });
+            
+            const count = selected.length;
+            message.textContent = count === 1
+                ? 'Are you sure you want to restore 1 selected excuse request from trash?'
+                : `Are you sure you want to restore ${count} selected excuse requests from trash?`;
+            
+            // Populate selected items list
+            if (selectedList && selectedListContent) {
+                const names = getSelectedExcuseNames();
+                let listHtml = '<div class="space-y-2">';
+                const maxShow = 10;
+                const shown = names.slice(0, maxShow);
+                const moreCount = names.length - shown.length;
+                
+                shown.forEach((name, idx) => {
+                    listHtml += `<div class="flex items-center gap-2 py-2 border-b border-gray-100 last:border-0">
+                        <span class="w-6 h-6 rounded-full bg-green-100 flex items-center justify-center text-xs font-bold text-green-600">${idx + 1}</span>
+                        <span class="font-medium">${escapeHtml(name)}</span>
+                    </div>`;
+                });
+                
+                if (moreCount > 0) {
+                    listHtml += `<div class="text-gray-500 text-xs pt-2">and ${moreCount} more...</div>`;
+                }
+                
+                listHtml += '</div>';
+                selectedListContent.innerHTML = listHtml;
+                selectedList.classList.remove('hidden');
+            }
+            
+            modal.classList.remove('hidden');
+        }
+
+        function closeBulkRestoreAllModal() {
+            document.getElementById('bulkRestoreAllModal').classList.add('hidden');
+            document.getElementById('bulkRestoreAllIds').innerHTML = '';
+            const selectedList = document.getElementById('bulkRestoreSelectedList');
+            if (selectedList) {
+                selectedList.classList.add('hidden');
+            }
+        }
+
+        function showBulkPermanentDeleteModal() {
+            const selected = getSelectedExcuseIds();
+            if (selected.length === 0) {
+                showToast('Please select at least one item to delete', 'warning');
+                return;
+            }
+            
+            const modal = document.getElementById('bulkPermanentDeleteModal');
+            const message = document.getElementById('bulkPermanentDeleteMessage');
+            const idsContainer = document.getElementById('bulkPermanentDeleteIds');
+            const selectedList = document.getElementById('bulkPermanentDeleteSelectedList');
+            const selectedListContent = selectedList.querySelector('div:last-child');
+            const confirmCheck = document.getElementById('confirmPermanentDeleteCheck');
+            const confirmBtn = document.getElementById('confirmPermanentDeleteBtn');
+            
+            // Clear previous hidden inputs
+            idsContainer.innerHTML = '';
+            
+            // Create hidden inputs for each selected ID
+            selected.forEach((id, index) => {
+                const idInput = document.createElement('input');
+                idInput.type = 'hidden';
+                idInput.name = `excuse_ids[${index}]`;
+                idInput.value = id;
+                idsContainer.appendChild(idInput);
+            });
+            
+            const count = selected.length;
+            message.textContent = `Are you sure you want to permanently delete ${count} selected excuse request${count > 1 ? 's' : ''}? This action cannot be undone.`;
+            
+            // Reset confirmation checkbox
+            if (confirmCheck) {
+                confirmCheck.checked = false;
+            }
+            if (confirmBtn) {
+                confirmBtn.disabled = true;
+                confirmBtn.classList.add('opacity-50', 'cursor-not-allowed');
+            }
+            
+            // Populate selected items list
+            if (selectedList && selectedListContent) {
+                const names = getSelectedExcuseNames();
+                let listHtml = '<div class="space-y-2">';
+                const maxShow = 10;
+                const shown = names.slice(0, maxShow);
+                const moreCount = names.length - shown.length;
+                
+                shown.forEach((name, idx) => {
+                    listHtml += `<div class="flex items-center gap-2 py-2 border-b border-gray-100 last:border-0">
+                        <span class="w-6 h-6 rounded-full bg-red-100 flex items-center justify-center text-xs font-bold text-red-600">${idx + 1}</span>
+                        <span class="font-medium">${escapeHtml(name)}</span>
+                    </div>`;
+                });
+                
+                if (moreCount > 0) {
+                    listHtml += `<div class="text-gray-500 text-xs pt-2">and ${moreCount} more...</div>`;
+                }
+                
+                listHtml += '</div>';
+                selectedListContent.innerHTML = listHtml;
+                selectedList.classList.remove('hidden');
+            }
+            
+            modal.classList.remove('hidden');
+        }
+
+        function closeBulkPermanentDeleteModal() {
+            document.getElementById('bulkPermanentDeleteModal').classList.add('hidden');
+            document.getElementById('bulkPermanentDeleteIds').innerHTML = '';
+            const selectedList = document.getElementById('bulkPermanentDeleteSelectedList');
+            if (selectedList) {
+                selectedList.classList.add('hidden');
+            }
+            
+            // Reset confirmation checkbox
+            const confirmCheck = document.getElementById('confirmPermanentDeleteCheck');
+            const confirmBtn = document.getElementById('confirmPermanentDeleteBtn');
+            if (confirmCheck) {
+                confirmCheck.checked = false;
+            }
+            if (confirmBtn) {
+                confirmBtn.disabled = true;
+                confirmBtn.classList.add('opacity-50', 'cursor-not-allowed');
+            }
+        }
+
+        function submitBulkPermanentDelete() {
+            const selected = getSelectedExcuseIds();
+            if (selected.length === 0) {
+                showToast('No items selected for deletion', 'warning');
+                closeBulkPermanentDeleteModal();
+                return;
+            }
+            
+            // Create form and submit
+            const form = document.createElement('form');
+            form.method = 'POST';
+            form.action = 'excuse_management.php?show_archived=1';
+            
+            const actionInput = document.createElement('input');
+            actionInput.type = 'hidden';
+            actionInput.name = 'bulk_action';
+            actionInput.value = 'delete';
+            form.appendChild(actionInput);
+            
+            const permanentInput = document.createElement('input');
+            permanentInput.type = 'hidden';
+            permanentInput.name = 'permanent_delete';
+            permanentInput.value = '1';
+            form.appendChild(permanentInput);
+            
+            selected.forEach((id, index) => {
+                const idInput = document.createElement('input');
+                idInput.type = 'hidden';
+                idInput.name = `excuse_ids[${index}]`;
+                idInput.value = id;
+                form.appendChild(idInput);
+            });
+            
+            document.body.appendChild(form);
+            form.submit();
+        }
         
         // View details function
+        function handleExcuseRowClick(event, id) {
+            if (event.target.closest('button, a, input, select, textarea, label')) {
+                return;
+            }
+
+            viewDetails(id);
+        }
+
         function viewDetails(id) {
             document.getElementById('detailsModal').classList.remove('hidden');
             
@@ -2442,6 +2972,8 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
         
         // Attachment functions
         function viewAttachment(path, userName) {
+            closeMultipleAttachmentsModal();
+
             currentAttachmentPath = path;
             currentAttachmentUser = userName;
             document.getElementById('attachmentUserName').textContent = userName;
@@ -2503,7 +3035,13 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
         
         function downloadAttachment() {
             if (currentAttachmentPath) {
-                window.open(currentAttachmentPath, '_blank');
+                const link = document.createElement('a');
+                link.href = currentAttachmentPath;
+                const parts = currentAttachmentPath.split('/');
+                link.download = parts[parts.length - 1] || 'attachment';
+                document.body.appendChild(link);
+                link.click();
+                document.body.removeChild(link);
             }
         }
         
@@ -2524,56 +3062,8 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
         }
         
         function deselectAll() {
-            document.querySelectorAll('.row-checkbox').forEach(cb => cb.checked = false);
+            document.querySelectorAll('.row-checkbox:not(:disabled)').forEach(cb => cb.checked = false);
             updateSelectedCount();
-        }
-        
-        function updateSelectedCount() {
-            const count = document.querySelectorAll('.row-checkbox:checked').length;
-            document.getElementById('selectedCount').textContent = count + ' selected';
-        }
-        
-        function executeBulkAction() {
-            const action = document.getElementById('bulkAction').value;
-            if (!action) {
-                showToast('Please select an action', 'warning');
-                return;
-            }
-            
-            const selected = [];
-            document.querySelectorAll('.row-checkbox:checked').forEach(cb => {
-                selected.push(cb.value);
-            });
-
-            if (action === 'restore_all') {
-                if (selected.length === 0) {
-                    showToast('Please select at least one item to restore', 'warning');
-                    return;
-                }
-                showBulkRestoreAllModal(selected);
-                return;
-            }
-
-            if (selected.length === 0) {
-                showToast('Please select at least one item', 'warning');
-                return;
-            }
-            
-            if (action === 'approve') {
-                if (confirm(`Are you sure you want to approve ${selected.length} excuse request(s)? This will mark attendance as excused for any associated events.`)) {
-                    bulkUpdateStatus(selected, 'approved');
-                }
-            } else if (action === 'deny') {
-                if (confirm(`Are you sure you want to deny ${selected.length} excuse request(s)?`)) {
-                    bulkUpdateStatus(selected, 'denied');
-                }
-            } else if (action === 'delete') {
-                const permanent = document.getElementById('permanentDelete') ? document.getElementById('permanentDelete').value === '1' : false;
-                const actionText = permanent ? 'permanently delete' : 'move to trash';
-                if (confirm(`Are you sure you want to ${actionText} ${selected.length} excuse request(s)?`)) {
-                    bulkDelete(selected, permanent);
-                }
-            }
         }
         
         function bulkUpdateStatus(excuseIds, status) {
@@ -2637,40 +3127,11 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
             document.body.appendChild(form);
             form.submit();
         }
-
-        function showBulkRestoreAllModal(excuseIds) {
-            const idsContainer = document.getElementById('bulkRestoreAllIds');
-            idsContainer.innerHTML = '';
-
-            excuseIds.forEach((id, index) => {
-                const idInput = document.createElement('input');
-                idInput.type = 'hidden';
-                idInput.name = `excuse_ids[${index}]`;
-                idInput.value = id;
-                idsContainer.appendChild(idInput);
-            });
-
-            const count = excuseIds.length;
-            const message = count === 1
-                ? 'Are you sure you want to restore 1 selected excuse request from trash?'
-                : `Are you sure you want to restore ${count} selected excuse requests from trash?`;
-            document.getElementById('bulkRestoreAllMessage').textContent = message;
-
-            document.getElementById('bulkRestoreAllModal').classList.remove('hidden');
-        }
-
-        function closeBulkRestoreAllModal() {
-            document.getElementById('bulkRestoreAllModal').classList.add('hidden');
-            document.getElementById('bulkRestoreAllIds').innerHTML = '';
-        }
         
         // Initialize on page load
         document.addEventListener('DOMContentLoaded', function() {
-            // Update active filters display
-            updateActiveFilters();
-            
             // Add event listeners for checkboxes
-            document.querySelectorAll('.row-checkbox').forEach(cb => {
+            document.querySelectorAll('.row-checkbox:not(:disabled)').forEach(cb => {
                 cb.addEventListener('change', updateSelectedCount);
             });
             
@@ -2682,23 +3143,43 @@ $show_archived = isset($_GET['show_archived']) && $_GET['show_archived'] == '1';
                 }
             });
             
+            // Permanent delete confirmation checkbox handler
+            const confirmPermanentCheck = document.getElementById('confirmPermanentDeleteCheck');
+            const confirmPermanentBtn = document.getElementById('confirmPermanentDeleteBtn');
+            
+            if (confirmPermanentCheck && confirmPermanentBtn) {
+                confirmPermanentCheck.addEventListener('change', function() {
+                    if (this.checked) {
+                        confirmPermanentBtn.disabled = false;
+                        confirmPermanentBtn.classList.remove('opacity-50', 'cursor-not-allowed');
+                    } else {
+                        confirmPermanentBtn.disabled = true;
+                        confirmPermanentBtn.classList.add('opacity-50', 'cursor-not-allowed');
+                    }
+                });
+            }
+            
             // Check for pending items and show notification
             const pendingCount = <?php echo $total_pending; ?>;
             if (pendingCount > 0 && !<?php echo json_encode($show_archived); ?>) {
                 showToast(`You have ${pendingCount} pending excuse request${pendingCount > 1 ? 's' : ''} to review`, 'info');
             }
+
+            updateSelectedCount();
         });
         
         // Close modals when clicking outside
         window.onclick = function(event) {
-            const modals = ['statusUpdateModal', 'deleteModal', 'restoreModal', 'bulkRestoreAllModal', 'detailsModal', 'attachmentModal', 'multipleAttachmentsModal'];
+            const modals = ['statusUpdateModal', 'deleteModal', 'restoreModal', 'bulkActionConfirmModal', 'bulkRestoreAllModal', 'bulkPermanentDeleteModal', 'detailsModal', 'attachmentModal', 'multipleAttachmentsModal'];
             modals.forEach(modalId => {
                 const modal = document.getElementById(modalId);
                 if (event.target == modal) {
                     if (modalId === 'statusUpdateModal') closeStatusUpdateModal();
                     if (modalId === 'deleteModal') closeDeleteModal();
                     if (modalId === 'restoreModal') closeRestoreModal();
+                    if (modalId === 'bulkActionConfirmModal') closeBulkActionConfirmModal();
                     if (modalId === 'bulkRestoreAllModal') closeBulkRestoreAllModal();
+                    if (modalId === 'bulkPermanentDeleteModal') closeBulkPermanentDeleteModal();
                     if (modalId === 'detailsModal') closeDetailsModal();
                     if (modalId === 'attachmentModal') closeAttachmentModal();
                     if (modalId === 'multipleAttachmentsModal') closeMultipleAttachmentsModal();

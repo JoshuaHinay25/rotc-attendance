@@ -300,7 +300,7 @@ CREATE TABLE `announcements` (
   `notes` text DEFAULT NULL,
   `target_audience` enum('all','cadets','mp','both') DEFAULT 'all',
   `priority` enum('low','medium','high','urgent') DEFAULT 'medium',
-  `status` enum('draft','published','expired','cancelled') DEFAULT 'draft',
+  `status` enum('draft','published','expired','cancelled','archived') DEFAULT 'draft',
   `created_by` int(11) NOT NULL,
   `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
   `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),

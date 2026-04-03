@@ -2,6 +2,7 @@
 // cadet_report.php
 require_once '../config/database.php';
 require_once '../includes/auth_check.php';
+require_once '../includes/attendance_status_helper.php';
 requireAdminLogin();
 
 $cadet_id = isset($_GET['cadet_id']) ? intval($_GET['cadet_id']) : 0;
@@ -24,43 +25,64 @@ if (!$cadet) {
 }
 
 // Get attendance records for this cadet
+$attendance_status_expr = rotcBuildUnifiedAttendanceStatusSql('eas', 'excuse');
 $stmt = $pdo->prepare("
     SELECT 
-        a.*,
         e.event_name,
         e.event_date,
         e.start_time,
         e.end_time,
         e.location,
         e.status as event_status,
-        TIMEDIFF(a.check_out_time, a.check_in_time) as duration,
-        TIMESTAMPDIFF(MINUTE, a.check_in_time, a.check_out_time) as duration_minutes
-    FROM event_attendance a
-    INNER JOIN events e ON a.event_id = e.id
-    WHERE a.cadet_id = ? AND YEAR(e.event_date) = ? AND MONTH(e.event_date) = ?
-    ORDER BY e.event_date DESC, a.check_in_time DESC
+        eas.check_in_time,
+        eas.check_out_time,
+        NULLIF(eas.check_in_status, '') as raw_check_in_status,
+        NULLIF(eas.check_out_status, '') as raw_check_out_status,
+        ({$attendance_status_expr}) as attendance_status,
+        eas.is_late_check_in,
+        eas.is_early_check_out,
+        TIMEDIFF(eas.check_out_time, eas.check_in_time) as duration,
+        TIMESTAMPDIFF(MINUTE, eas.check_in_time, eas.check_out_time) as duration_minutes
+    FROM events e
+    LEFT JOIN event_attendance_summary eas ON e.id = eas.event_id AND eas.cadet_id = ?
+    WHERE e.deleted_at IS NULL AND YEAR(e.event_date) = ? AND MONTH(e.event_date) = ?
+    ORDER BY e.event_date DESC, COALESCE(eas.updated_at, eas.check_out_time, eas.check_in_time) DESC
 ");
 $stmt->execute([$cadet_id, $year, $month]);
 $attendance = $stmt->fetchAll();
+$attendance = array_map(static function(array $record): array {
+    $record = rotcNormalizeAttendanceDisplayRecord($record);
+    $record['check_in_display'] = rotcFormatAttendanceTimeDisplay(
+        $record['check_in_time'] ?? null,
+        $record['check_in_status'] ?? 'absent',
+        'check_in'
+    );
+    $record['check_out_display'] = rotcFormatAttendanceTimeDisplay(
+        $record['check_out_time'] ?? null,
+        $record['check_out_status'] ?? 'absent',
+        'check_out'
+    );
+    return $record;
+}, $attendance);
 
 // Get monthly statistics
 $stats_sql = "SELECT 
                 COUNT(*) as total_events,
-                SUM(CASE WHEN a.attendance_status = 'present' THEN 1 ELSE 0 END) as present,
-                SUM(CASE WHEN a.attendance_status = 'late' THEN 1 ELSE 0 END) as late,
-                SUM(CASE WHEN a.attendance_status = 'absent' THEN 1 ELSE 0 END) as absent,
-                SUM(CASE WHEN a.attendance_status = 'excused' THEN 1 ELSE 0 END) as excused,
+                SUM(CASE WHEN {$attendance_status_expr} = 'present' THEN 1 ELSE 0 END) as present,
+                SUM(CASE WHEN {$attendance_status_expr} = 'late' THEN 1 ELSE 0 END) as late,
+                SUM(CASE WHEN {$attendance_status_expr} = 'absent' THEN 1 ELSE 0 END) as absent,
+                SUM(CASE WHEN {$attendance_status_expr} = 'excuse' THEN 1 ELSE 0 END) as excused,
                 AVG(CASE 
-                    WHEN a.check_in_time IS NOT NULL AND a.check_out_time IS NOT NULL 
-                    THEN TIMESTAMPDIFF(MINUTE, a.check_in_time, a.check_out_time)
+                    WHEN eas.check_in_time IS NOT NULL AND eas.check_out_time IS NOT NULL 
+                    THEN TIMESTAMPDIFF(MINUTE, eas.check_in_time, eas.check_out_time)
                     ELSE NULL 
                 END) as avg_duration,
-                SUM(CASE WHEN a.check_in_time IS NOT NULL AND a.check_out_time IS NOT NULL 
-                    THEN TIMESTAMPDIFF(MINUTE, a.check_in_time, a.check_out_time)
+                SUM(CASE WHEN eas.check_in_time IS NOT NULL AND eas.check_out_time IS NOT NULL 
+                    THEN TIMESTAMPDIFF(MINUTE, eas.check_in_time, eas.check_out_time)
                     ELSE 0 END) as total_minutes
-            FROM event_attendance a
-            INNER JOIN events e ON a.event_id = e.id
-            WHERE a.cadet_id = ? AND YEAR(e.event_date) = ? AND MONTH(e.event_date) = ?";
+            FROM events e
+            LEFT JOIN event_attendance_summary eas ON e.id = eas.event_id AND eas.cadet_id = ?
+            WHERE e.deleted_at IS NULL AND YEAR(e.event_date) = ? AND MONTH(e.event_date) = ?";
 $stmt = $pdo->prepare($stats_sql);
 $stmt->execute([$cadet_id, $year, $month]);
 $stats = $stmt->fetch();
@@ -69,10 +91,10 @@ $stats = $stmt->fetch();
 $yearly_sql = "SELECT 
                 MONTH(e.event_date) as month,
                 COUNT(*) as total,
-                SUM(CASE WHEN a.attendance_status = 'present' THEN 1 ELSE 0 END) as present
-            FROM event_attendance a
-            INNER JOIN events e ON a.event_id = e.id
-            WHERE a.cadet_id = ? AND YEAR(e.event_date) = ?
+                SUM(CASE WHEN {$attendance_status_expr} IN ('present', 'late') THEN 1 ELSE 0 END) as present
+            FROM events e
+            LEFT JOIN event_attendance_summary eas ON e.id = eas.event_id AND eas.cadet_id = ?
+            WHERE e.deleted_at IS NULL AND YEAR(e.event_date) = ?
             GROUP BY MONTH(e.event_date)
             ORDER BY month";
 $stmt = $pdo->prepare($yearly_sql);
@@ -108,13 +130,13 @@ $yearly_data = $stmt->fetchAll();
         .badge-present { background: #dcfce7; color: #166534; }
         .badge-late { background: #fef3c7; color: #92400e; }
         .badge-absent { background: #fee2e2; color: #991b1b; }
-        .badge-excused { background: #dbeafe; color: #1e40af; }
+        .badge-excused, .badge-excuse { background: #dbeafe; color: #1e40af; }
     </style>
 </head>
 <body class="bg-gray-50">
     <?php include 'dashboard_header.php'; ?>
     
-    <div class="main-content ml-64 min-h-screen">
+    <div class="main-content ml-72 min-h-screen">
         <div class="p-8">
             <!-- Header -->
             <div class="flex justify-between items-center mb-6 no-print">
@@ -271,7 +293,7 @@ $yearly_data = $stmt->fetchAll();
                                         </td>
                                         <td class="px-4 py-2">
                                             <span class="badge badge-<?php echo $record['attendance_status']; ?>">
-                                                <?php echo ucfirst($record['attendance_status']); ?>
+                                                <?php echo htmlspecialchars(rotcFormatAttendanceStatusLabel($record['attendance_status'] ?? 'absent', 'Absent')); ?>
                                             </span>
                                         </td>
                                     </tr>

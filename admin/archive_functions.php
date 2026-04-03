@@ -1,502 +1,465 @@
-// archive_functions.php
 <?php
 
-// Check if database.php has been included
 if (!isset($pdo)) {
     require_once '../config/database.php';
 }
 
-// Include auth functions if needed functions aren't defined
-if (!function_exists('isAdminLoggedIn')) {
+if (!function_exists('isAdminLoggedIn') || !function_exists('logActivity')) {
     require_once '../includes/auth_check.php';
 }
 
-if (!function_exists('logActivity')) {
-    require_once '../includes/auth_check.php';
+if (!function_exists('archiveTableHasColumn')) {
+    function archiveTableHasColumn(PDO $pdo, string $table, string $column): bool
+    {
+        static $cache = [];
+
+        $cache_key = $table . '.' . $column;
+        if (array_key_exists($cache_key, $cache)) {
+            return $cache[$cache_key];
+        }
+
+        try {
+            $quoted_column = $pdo->quote($column);
+            $stmt = $pdo->query("SHOW COLUMNS FROM `$table` LIKE $quoted_column");
+            $cache[$cache_key] = $stmt ? (bool)$stmt->fetch(PDO::FETCH_ASSOC) : false;
+        } catch (Throwable $e) {
+            $cache[$cache_key] = false;
+        }
+
+        return $cache[$cache_key];
+    }
 }
 
-function moveToArchive($type, $id, $reason = '') {
+function moveToArchive($type, $id, $reason = '')
+{
     global $pdo;
-    
-    // Check if admin is logged in and has permission
+
     if (!isAdminLoggedIn()) {
         return false;
     }
-    
-    $deleted_by = $_SESSION['admin_id'];
-    
+
+    $deleted_by = (int)($_SESSION['admin_id'] ?? 0);
+    $id = (int)$id;
+    $type = trim((string)$type);
+    $reason = trim((string)$reason);
+
+    if ($deleted_by <= 0 || $id <= 0) {
+        return false;
+    }
+
     try {
         $pdo->beginTransaction();
-        
-        switch($type) {
+
+        switch ($type) {
             case 'admin':
-                // Get admin data
-                $stmt = $pdo->prepare("SELECT 
-                    id, username, email, password, full_name, role, 
-                    account_status, status_reason, profile_image, last_login 
-                    FROM admins WHERE id = ?");
+                $stmt = $pdo->prepare("
+                    SELECT id, username, email, password, full_name, role,
+                           account_status, status_reason, profile_image, last_login
+                    FROM admins
+                    WHERE id = ?
+                ");
                 $stmt->execute([$id]);
-                $admin = $stmt->fetch();
-                
+                $admin = $stmt->fetch(PDO::FETCH_ASSOC);
+
                 if (!$admin) {
                     $pdo->rollBack();
                     return false;
                 }
-                
-                // Check if not deleting yourself
-                if ($admin['id'] == $_SESSION['admin_id']) {
+
+                if ((int)$admin['id'] === $deleted_by) {
                     $pdo->rollBack();
                     return false;
                 }
-                
-                // Insert into archive
-                $stmt = $pdo->prepare("INSERT INTO admin_archives 
-                    (original_id, username, email, password, full_name, role, account_status, 
-                     profile_image, last_login, deleted_by, reason, deleted_at) 
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())");
-                
+
+                $replacement_admin_id = $deleted_by;
+
+                $checkAdminStmt = $pdo->prepare("SELECT id FROM admins WHERE id = ?");
+                $checkAdminStmt->execute([$replacement_admin_id]);
+                if (!$checkAdminStmt->fetchColumn()) {
+                    $pdo->rollBack();
+                    return false;
+                }
+
+                $stmt = $pdo->prepare("
+                    INSERT INTO admin_archives
+                    (
+                        original_id, username, email, password, full_name, role,
+                        account_status, profile_image, last_login, deleted_by, reason, deleted_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
+                ");
                 $stmt->execute([
-                    $admin['id'], 
-                    $admin['username'] ?? '', 
-                    $admin['email'] ?? '', 
+                    $admin['id'],
+                    $admin['username'] ?? '',
+                    $admin['email'] ?? '',
                     $admin['password'] ?? '',
-                    $admin['full_name'] ?? '', 
-                    $admin['role'] ?? 'admin', 
+                    $admin['full_name'] ?? '',
+                    $admin['role'] ?? 'admin',
                     $admin['account_status'] ?? 'pending',
-                    $admin['profile_image'] ?? NULL, 
-                    $admin['last_login'] ?? NULL, 
-                    $deleted_by, 
+                    $admin['profile_image'] ?? null,
+                    $admin['last_login'] ?? null,
+                    $deleted_by,
                     $reason
                 ]);
-                
-                // Log the activity
-                logActivity('admin_deleted', "Archived admin: {$admin['username']} (ID: {$admin['id']})");
-                
-                // Delete from original table
+
+                $reassignQueries = [
+                    ['table' => 'cadet_accounts', 'column' => 'created_by', 'sql' => "UPDATE cadet_accounts SET created_by = ? WHERE created_by = ?"],
+                    ['table' => 'announcements', 'column' => 'created_by', 'sql' => "UPDATE announcements SET created_by = ? WHERE created_by = ?"],
+                    ['table' => 'events', 'column' => 'created_by', 'sql' => "UPDATE events SET created_by = ? WHERE created_by = ?"],
+                    ['table' => 'event_qr_logs', 'column' => 'generated_by', 'sql' => "UPDATE event_qr_logs SET generated_by = ? WHERE generated_by = ?"],
+                    ['table' => 'admin_settings', 'column' => 'admin_id', 'sql' => "UPDATE admin_settings SET admin_id = ? WHERE admin_id = ?"],
+                    ['table' => 'admin_status_logs', 'column' => 'admin_id', 'sql' => "UPDATE admin_status_logs SET admin_id = ? WHERE admin_id = ?"],
+                    ['table' => 'admin_status_logs', 'column' => 'changed_by_admin_id', 'sql' => "UPDATE admin_status_logs SET changed_by_admin_id = ? WHERE changed_by_admin_id = ?"]
+                ];
+
+                foreach ($reassignQueries as $query) {
+                    if (!archiveTableHasColumn($pdo, $query['table'], $query['column'])) {
+                        continue;
+                    }
+
+                    $reassignStmt = $pdo->prepare($query['sql']);
+                    $reassignStmt->execute([$replacement_admin_id, $admin['id']]);
+                }
+
+                $nullifyQueries = [
+                    ['table' => 'cadet_accounts', 'column' => 'archived_by', 'sql' => "UPDATE cadet_accounts SET archived_by = NULL WHERE archived_by = ?"],
+                    ['table' => 'excuse_action_logs', 'column' => 'performed_by_admin_id', 'sql' => "UPDATE excuse_action_logs SET performed_by_admin_id = NULL WHERE performed_by_admin_id = ?"],
+                    ['table' => 'events', 'column' => 'deleted_by', 'sql' => "UPDATE events SET deleted_by = NULL WHERE deleted_by = ?"]
+                ];
+
+                foreach ($nullifyQueries as $query) {
+                    if (!archiveTableHasColumn($pdo, $query['table'], $query['column'])) {
+                        continue;
+                    }
+
+                    $nullifyStmt = $pdo->prepare($query['sql']);
+                    $nullifyStmt->execute([$admin['id']]);
+                }
+
+                logActivity(
+                    'admin_deleted',
+                    "Archived admin: {$admin['username']} (ID: {$admin['id']}) and reassigned dependent records to admin ID {$replacement_admin_id}"
+                );
+
                 $stmt = $pdo->prepare("DELETE FROM admins WHERE id = ?");
                 $stmt->execute([$id]);
-                
+
                 $pdo->commit();
                 return true;
-                
+
             case 'cadet':
-                // Get cadet data
-                $stmt = $pdo->prepare("SELECT 
-                    id, username, email, password, first_name, last_name, middle_name,
-                    course, full_address, platoon, company, dob, mothers_name, fathers_name,
-                    profile_image, status, last_login, created_by 
-                    FROM cadet_accounts WHERE id = ?");
+                $stmt = $pdo->prepare("
+                    SELECT id, email, password, first_name, last_name, gender, middle_name,
+                           course, platoon, company, dob, place_of_birth, cp_number,
+                           present_address, permanent_address, mothers_name, fathers_name,
+                           emergency_name, emergency_address, emergency_cp, profile_image,
+                           status, last_login, created_by
+                    FROM cadet_accounts
+                    WHERE id = ?
+                ");
                 $stmt->execute([$id]);
-                $cadet = $stmt->fetch();
-                
+                $cadet = $stmt->fetch(PDO::FETCH_ASSOC);
+
                 if (!$cadet) {
                     $pdo->rollBack();
                     return false;
                 }
-                
-                // Insert into archive
-                $stmt = $pdo->prepare("INSERT INTO cadet_archives 
-                    (original_id, username, email, password, first_name, last_name, middle_name, 
-                     course, full_address, platoon, company, dob, mothers_name, fathers_name,
-                     profile_image, status, last_login, created_by, deleted_by, reason, deleted_at) 
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())");
-                
+
+                $stmt = $pdo->prepare("
+                    INSERT INTO cadet_archives
+                    (
+                        original_id, email, password, first_name, last_name, gender, middle_name,
+                        dob, place_of_birth, cp_number, present_address, permanent_address,
+                        course, company, platoon, mothers_name, fathers_name, emergency_name,
+                        emergency_address, emergency_cp, profile_image, status, last_login,
+                        created_by, deleted_by, reason, deleted_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
+                ");
                 $stmt->execute([
-                    $cadet['id'], 
-                    $cadet['username'] ?? '', 
-                    $cadet['email'] ?? '', 
+                    $cadet['id'],
+                    $cadet['email'] ?? '',
                     $cadet['password'] ?? '',
-                    $cadet['first_name'] ?? '', 
-                    $cadet['last_name'] ?? '', 
+                    $cadet['first_name'] ?? '',
+                    $cadet['last_name'] ?? '',
+                    $cadet['gender'] ?? null,
                     $cadet['middle_name'] ?? '',
-                    $cadet['course'] ?? '', 
-                    $cadet['full_address'] ?? '', 
-                    $cadet['platoon'] ?? '', 
+                    $cadet['dob'] ?? null,
+                    $cadet['place_of_birth'] ?? null,
+                    $cadet['cp_number'] ?? null,
+                    $cadet['present_address'] ?? null,
+                    $cadet['permanent_address'] ?? null,
+                    $cadet['course'] ?? '',
                     $cadet['company'] ?? '',
-                    $cadet['dob'] ?? NULL, 
-                    $cadet['mothers_name'] ?? '', 
+                    $cadet['platoon'] ?? '',
+                    $cadet['mothers_name'] ?? '',
                     $cadet['fathers_name'] ?? '',
-                    $cadet['profile_image'] ?? NULL, 
-                    $cadet['status'] ?? 'active', 
-                    $cadet['last_login'] ?? NULL,
-                    $cadet['created_by'] ?? NULL, 
-                    $deleted_by, 
+                    $cadet['emergency_name'] ?? null,
+                    $cadet['emergency_address'] ?? null,
+                    $cadet['emergency_cp'] ?? null,
+                    $cadet['profile_image'] ?? null,
+                    $cadet['status'] ?? 'pending',
+                    $cadet['last_login'] ?? null,
+                    $cadet['created_by'] ?? null,
+                    $deleted_by,
                     $reason
                 ]);
-                
-                // Log the activity
-                logActivity('cadet_deleted', "Archived cadet: {$cadet['username']} (ID: {$cadet['id']})");
-                
-                // Delete from original table
+
+                logActivity('cadet_deleted', "Archived cadet: {$cadet['email']} (ID: {$cadet['id']})");
+
                 $stmt = $pdo->prepare("DELETE FROM cadet_accounts WHERE id = ?");
                 $stmt->execute([$id]);
-                
+
                 $pdo->commit();
                 return true;
-                
-            case 'mp':
-                // Get MP data
-                $stmt = $pdo->prepare("SELECT 
-                    id, username, email, password, first_name, last_name, middle_name,
-                    course, full_address, platoon, company, dob, mothers_name, fathers_name,
-                    profile_image, status, last_login, created_by 
-                    FROM mp_accounts WHERE id = ?");
-                $stmt->execute([$id]);
-                $mp = $stmt->fetch();
-                
-                if (!$mp) {
-                    $pdo->rollBack();
-                    return false;
-                }
-                
-                // Insert into archive
-                $stmt = $pdo->prepare("INSERT INTO mp_archives 
-                    (original_id, username, email, password, first_name, last_name, middle_name, 
-                     course, full_address, platoon, company, dob, mothers_name, fathers_name,
-                     mp_rank, profile_image, status, last_login, created_by, deleted_by, reason, deleted_at) 
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Private', ?, ?, ?, ?, ?, ?, NOW())");
-                
-                $stmt->execute([
-                    $mp['id'], 
-                    $mp['username'] ?? '', 
-                    $mp['email'] ?? '', 
-                    $mp['password'] ?? '',
-                    $mp['first_name'] ?? '', 
-                    $mp['last_name'] ?? '', 
-                    $mp['middle_name'] ?? '',
-                    $mp['course'] ?? '', 
-                    $mp['full_address'] ?? '', 
-                    $mp['platoon'] ?? '', 
-                    $mp['company'] ?? '',
-                    $mp['dob'] ?? NULL, 
-                    $mp['mothers_name'] ?? '', 
-                    $mp['fathers_name'] ?? '',
-                    $mp['profile_image'] ?? NULL, 
-                    $mp['status'] ?? 'active', 
-                    $mp['last_login'] ?? NULL,
-                    $mp['created_by'] ?? NULL, 
-                    $deleted_by, 
-                    $reason
-                ]);
-                
-                // Log the activity
-                logActivity('mp_deleted', "Archived MP: {$mp['username']} (ID: {$mp['id']})");
-                
-                // Delete from original table
-                $stmt = $pdo->prepare("DELETE FROM mp_accounts WHERE id = ?");
-                $stmt->execute([$id]);
-                
-                $pdo->commit();
-                return true;
-                
+
             default:
                 $pdo->rollBack();
                 return false;
         }
-        
     } catch (PDOException $e) {
-        $pdo->rollBack();
-        error_log("Move to archive error: " . $e->getMessage() . " - Type: $type, ID: $id - SQL Error: " . $e->getMessage());
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+
+        error_log("Move to archive error: " . $e->getMessage() . " - Type: $type, ID: $id");
         return false;
     }
 }
 
-function restoreFromArchive($type, $archive_id, $set_pending = true) {
+function restoreFromArchive($type, $archive_id, $set_pending = true)
+{
     global $pdo;
-    
-    // Check if admin is logged in and has permission
+
     if (!isAdminLoggedIn()) {
         return false;
     }
-    
+
+    $archive_id = (int)$archive_id;
+    $type = trim((string)$type);
+
+    if ($archive_id <= 0) {
+        return false;
+    }
+
     try {
         $pdo->beginTransaction();
-        
-        switch($type) {
+
+        switch ($type) {
             case 'admin':
-                // Get archived admin data
                 $stmt = $pdo->prepare("SELECT * FROM admin_archives WHERE id = ?");
                 $stmt->execute([$archive_id]);
-                $admin = $stmt->fetch();
-                
+                $admin = $stmt->fetch(PDO::FETCH_ASSOC);
+
                 if (!$admin) {
                     $pdo->rollBack();
                     return false;
                 }
-                
-                // Check if username or email already exists
+
                 $check_stmt = $pdo->prepare("SELECT id FROM admins WHERE username = ? OR email = ?");
                 $check_stmt->execute([$admin['username'], $admin['email']]);
-                
+
                 if ($check_stmt->rowCount() > 0) {
                     $pdo->rollBack();
-                    return false; // Username or email already in use
+                    return false;
                 }
-                
-                // Determine status based on $set_pending parameter
+
                 $status = $set_pending ? 'pending' : ($admin['account_status'] ?? 'pending');
-                $status_reason = $set_pending ? 
-                    'Restored from archive - requires re-approval' : 
-                    ($admin['reason'] ?? 'Restored from archive');
-                
-                // Insert back into admins table
-                $stmt = $pdo->prepare("INSERT INTO admins 
-                    (username, email, password, full_name, role, account_status, status_reason, 
-                     profile_image, last_login, created_at, updated_at) 
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())");
-                
+                $status_reason = $set_pending
+                    ? 'Restored from archive - requires re-approval'
+                    : ($admin['reason'] ?? 'Restored from archive');
+
+                $stmt = $pdo->prepare("
+                    INSERT INTO admins
+                    (
+                        username, email, password, full_name, role, account_status, status_reason,
+                        profile_image, last_login, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())
+                ");
                 $stmt->execute([
-                    $admin['username'], 
-                    $admin['email'], 
+                    $admin['username'],
+                    $admin['email'],
                     $admin['password'],
-                    $admin['full_name'], 
+                    $admin['full_name'],
                     $admin['role'] ?? 'admin',
                     $status,
                     $status_reason,
-                    $admin['profile_image'], 
-                    $admin['last_login']
+                    $admin['profile_image'] ?? null,
+                    $admin['last_login'] ?? null
                 ]);
-                
-                // Log the activity
-                $status_text = $set_pending ? 'pending' : $status;
-                logActivity('admin_restored', "Restored admin: {$admin['username']} (ID: {$admin['original_id']}) - Status: $status_text");
-                
-                // Delete from archive
+
+                logActivity(
+                    'admin_restored',
+                    "Restored admin: {$admin['username']} (ID: {$admin['original_id']}) - Status: {$status}"
+                );
+
                 $stmt = $pdo->prepare("DELETE FROM admin_archives WHERE id = ?");
                 $stmt->execute([$archive_id]);
-                
+
                 $pdo->commit();
                 return true;
-                
+
             case 'cadet':
-                // Get archived cadet data
                 $stmt = $pdo->prepare("SELECT * FROM cadet_archives WHERE id = ?");
                 $stmt->execute([$archive_id]);
-                $cadet = $stmt->fetch();
-                
+                $cadet = $stmt->fetch(PDO::FETCH_ASSOC);
+
                 if (!$cadet) {
                     $pdo->rollBack();
                     return false;
                 }
-                
-                // Check if username or email already exists
-                $check_stmt = $pdo->prepare("SELECT id FROM cadet_accounts WHERE username = ? OR email = ?");
-                $check_stmt->execute([$cadet['username'], $cadet['email']]);
-                
+
+                $check_stmt = $pdo->prepare("SELECT id FROM cadet_accounts WHERE email = ?");
+                $check_stmt->execute([$cadet['email']]);
+
                 if ($check_stmt->rowCount() > 0) {
                     $pdo->rollBack();
                     return false;
                 }
-                
-                // Determine status based on $set_pending parameter
+
                 $status = $set_pending ? 'pending' : ($cadet['status'] ?? 'pending');
-                
-                // Insert back into cadet_accounts table
-                $stmt = $pdo->prepare("INSERT INTO cadet_accounts 
-                    (username, email, password, first_name, last_name, middle_name, 
-                     course, full_address, platoon, company, dob, mothers_name, fathers_name,
-                     profile_image, status, last_login, created_by, created_at, updated_at) 
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())");
-                
+
+                $stmt = $pdo->prepare("
+                    INSERT INTO cadet_accounts
+                    (
+                        email, password, first_name, last_name, gender, middle_name,
+                        course, platoon, company, dob, place_of_birth, cp_number,
+                        present_address, permanent_address, mothers_name, fathers_name,
+                        emergency_name, emergency_address, emergency_cp, profile_image,
+                        status, last_login, created_by, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())
+                ");
                 $stmt->execute([
-                    $cadet['username'], 
-                    $cadet['email'], 
+                    $cadet['email'],
                     $cadet['password'],
-                    $cadet['first_name'], 
-                    $cadet['last_name'], 
+                    $cadet['first_name'],
+                    $cadet['last_name'],
+                    $cadet['gender'] ?? null,
                     $cadet['middle_name'],
-                    $cadet['course'], 
-                    $cadet['full_address'], 
-                    $cadet['platoon'], 
+                    $cadet['course'],
+                    $cadet['platoon'],
                     $cadet['company'],
-                    $cadet['dob'], 
-                    $cadet['mothers_name'], 
+                    $cadet['dob'] ?: null,
+                    $cadet['place_of_birth'] ?? null,
+                    $cadet['cp_number'] ?? null,
+                    $cadet['present_address'] ?? null,
+                    $cadet['permanent_address'] ?? null,
+                    $cadet['mothers_name'],
                     $cadet['fathers_name'],
-                    $cadet['profile_image'], 
+                    $cadet['emergency_name'] ?? null,
+                    $cadet['emergency_address'] ?? null,
+                    $cadet['emergency_cp'] ?? null,
+                    $cadet['profile_image'] ?? null,
                     $status,
-                    $cadet['last_login'],
-                    $cadet['created_by']
+                    $cadet['last_login'] ?? null,
+                    $cadet['created_by'] ?: null
                 ]);
-                
-                // Log the activity
-                $status_text = $set_pending ? 'pending' : $status;
-                logActivity('cadet_restored', "Restored cadet: {$cadet['username']} - Status: $status_text");
-                
-                // Delete from archive
+
+                logActivity(
+                    'cadet_restored',
+                    "Restored cadet: {$cadet['email']} - Status: {$status}"
+                );
+
                 $stmt = $pdo->prepare("DELETE FROM cadet_archives WHERE id = ?");
                 $stmt->execute([$archive_id]);
-                
+
                 $pdo->commit();
                 return true;
-                
-            case 'mp':
-                // Get archived MP data
-                $stmt = $pdo->prepare("SELECT * FROM mp_archives WHERE id = ?");
-                $stmt->execute([$archive_id]);
-                $mp = $stmt->fetch();
-                
-                if (!$mp) {
-                    $pdo->rollBack();
-                    return false;
-                }
-                
-                // Check if username or email already exists
-                $check_stmt = $pdo->prepare("SELECT id FROM mp_accounts WHERE username = ? OR email = ?");
-                $check_stmt->execute([$mp['username'], $mp['email']]);
-                
-                if ($check_stmt->rowCount() > 0) {
-                    $pdo->rollBack();
-                    return false;
-                }
-                
-                // Determine status based on $set_pending parameter
-                $status = $set_pending ? 'pending' : ($mp['status'] ?? 'pending');
-                
-                // Insert back into mp_accounts table
-                $stmt = $pdo->prepare("INSERT INTO mp_accounts 
-                    (username, email, password, first_name, last_name, middle_name, 
-                     course, full_address, platoon, company, dob, mothers_name, fathers_name,
-                     profile_image, status, last_login, created_by, created_at, updated_at) 
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())");
-                
-                $stmt->execute([
-                    $mp['username'], 
-                    $mp['email'], 
-                    $mp['password'],
-                    $mp['first_name'], 
-                    $mp['last_name'], 
-                    $mp['middle_name'],
-                    $mp['course'], 
-                    $mp['full_address'], 
-                    $mp['platoon'], 
-                    $mp['company'],
-                    $mp['dob'], 
-                    $mp['mothers_name'], 
-                    $mp['fathers_name'],
-                    $mp['profile_image'], 
-                    $status,
-                    $mp['last_login'],
-                    $mp['created_by']
-                ]);
-                
-                // Log the activity
-                $status_text = $set_pending ? 'pending' : $status;
-                logActivity('mp_restored', "Restored MP: {$mp['username']} - Status: $status_text");
-                
-                // Delete from archive
-                $stmt = $pdo->prepare("DELETE FROM mp_archives WHERE id = ?");
-                $stmt->execute([$archive_id]);
-                
-                $pdo->commit();
-                return true;
-                
+
             default:
                 $pdo->rollBack();
                 return false;
         }
-        
     } catch (PDOException $e) {
-        $pdo->rollBack();
-        error_log("Restore error: " . $e->getMessage() . " - Type: $type, ID: $archive_id");
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+
+        error_log("Restore error: " . $e->getMessage() . " - Type: $type, Archive ID: $archive_id");
         return false;
     }
 }
 
-function permanentDeleteFromArchive($type, $archive_id) {
+function permanentDeleteFromArchive($type, $archive_id)
+{
     global $pdo;
-    
-    // Check if admin is logged in and has permission
+
     if (!isAdminLoggedIn()) {
         return false;
     }
-    
-    switch($type) {
+
+    $archive_id = (int)$archive_id;
+    $type = trim((string)$type);
+
+    if ($archive_id <= 0) {
+        return false;
+    }
+
+    switch ($type) {
         case 'admin':
-            // Log before deletion
             $stmt = $pdo->prepare("SELECT username FROM admin_archives WHERE id = ?");
             $stmt->execute([$archive_id]);
-            $admin = $stmt->fetch();
-            
+            $admin = $stmt->fetch(PDO::FETCH_ASSOC);
+
             if ($admin) {
                 logActivity('admin_permanently_deleted', "Permanently deleted admin: {$admin['username']}");
             }
-            
+
             $stmt = $pdo->prepare("DELETE FROM admin_archives WHERE id = ?");
-            break;
+            return $stmt->execute([$archive_id]);
+
         case 'cadet':
-            // Log before deletion
-            $stmt = $pdo->prepare("SELECT username FROM cadet_archives WHERE id = ?");
+            $stmt = $pdo->prepare("SELECT email FROM cadet_archives WHERE id = ?");
             $stmt->execute([$archive_id]);
-            $cadet = $stmt->fetch();
-            
+            $cadet = $stmt->fetch(PDO::FETCH_ASSOC);
+
             if ($cadet) {
-                logActivity('cadet_permanently_deleted', "Permanently deleted cadet: {$cadet['username']}");
+                logActivity('cadet_permanently_deleted', "Permanently deleted cadet: {$cadet['email']}");
             }
-            
+
             $stmt = $pdo->prepare("DELETE FROM cadet_archives WHERE id = ?");
-            break;
-        case 'mp':
-            // Log before deletion
-            $stmt = $pdo->prepare("SELECT username FROM mp_archives WHERE id = ?");
-            $stmt->execute([$archive_id]);
-            $mp = $stmt->fetch();
-            
-            if ($mp) {
-                logActivity('mp_permanently_deleted', "Permanently deleted MP: {$mp['username']}");
-            }
-            
-            $stmt = $pdo->prepare("DELETE FROM mp_archives WHERE id = ?");
-            break;
+            return $stmt->execute([$archive_id]);
+
         default:
             return false;
     }
-    
-    return $stmt->execute([$archive_id]);
 }
 
-function getArchiveStats() {
+function getArchiveStats()
+{
     global $pdo;
-    
+
     $stats = [
-        'total_archived' => 0,
-        'admin_archives' => 0,
-        'cadet_archives' => 0,
-        'mp_archives' => 0,
+        'total_archived'  => 0,
+        'admin_archives'  => 0,
+        'cadet_archives'  => 0,
         'recent_archives' => 0
     ];
-    
+
     try {
-        // Admin archives count
-        $stmt = $pdo->query("SELECT COUNT(*) as count FROM admin_archives");
-        $stats['admin_archives'] = $stmt->fetch()['count'];
-        
-        // Cadet archives count
-        $stmt = $pdo->query("SELECT COUNT(*) as count FROM cadet_archives");
-        $stats['cadet_archives'] = $stmt->fetch()['count'];
-        
-        // MP archives count
-        $stmt = $pdo->query("SELECT COUNT(*) as count FROM mp_archives");
-        $stats['mp_archives'] = $stmt->fetch()['count'];
-        
-        // Total archives
-        $stats['total_archived'] = $stats['admin_archives'] + $stats['cadet_archives'] + $stats['mp_archives'];
-        
-        // Recent archives (last 7 days)
-        $stmt = $pdo->prepare("SELECT COUNT(*) as count FROM (
-            SELECT deleted_at FROM admin_archives WHERE deleted_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)
-            UNION ALL
-            SELECT deleted_at FROM cadet_archives WHERE deleted_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)
-            UNION ALL
-            SELECT deleted_at FROM mp_archives WHERE deleted_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)
-        ) as recent_archives");
+        $stmt = $pdo->query("SELECT COUNT(*) AS count FROM admin_archives");
+        $stats['admin_archives'] = (int)$stmt->fetch(PDO::FETCH_ASSOC)['count'];
+
+        $stmt = $pdo->query("SELECT COUNT(*) AS count FROM cadet_archives");
+        $stats['cadet_archives'] = (int)$stmt->fetch(PDO::FETCH_ASSOC)['count'];
+
+        $stats['total_archived'] = $stats['admin_archives'] + $stats['cadet_archives'];
+
+        $stmt = $pdo->prepare("
+            SELECT COUNT(*) AS count
+            FROM (
+                SELECT deleted_at FROM admin_archives WHERE deleted_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)
+                UNION ALL
+                SELECT deleted_at FROM cadet_archives WHERE deleted_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)
+            ) AS recent_archives
+        ");
         $stmt->execute();
-        $stats['recent_archives'] = $stmt->fetch()['count'];
-        
+        $stats['recent_archives'] = (int)$stmt->fetch(PDO::FETCH_ASSOC)['count'];
     } catch (PDOException $e) {
         error_log("Archive stats error: " . $e->getMessage());
     }
-    
+
     return $stats;
 }
-
-?>

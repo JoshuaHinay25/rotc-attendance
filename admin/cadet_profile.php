@@ -50,6 +50,43 @@ $status_classes = [
 ];
 
 $status_class = $status_classes[$cadet['status']] ?? 'bg-gray-100 text-gray-800';
+
+if (!function_exists('getCadetProfileImageUrl')) {
+    function getCadetProfileImageUrl(?string $filename): string {
+        $uploadsDir = __DIR__ . '/../uploads/profile_images/';
+        if ($filename) {
+            $filePath = realpath($uploadsDir . $filename);
+            if ($filePath && file_exists($filePath)) {
+                return '../uploads/profile_images/' . rawurlencode($filename);
+            }
+        }
+
+        $svg = '<svg width="160" height="160" viewBox="0 0 160 160" fill="none" xmlns="http://www.w3.org/2000/svg"><rect width="160" height="160" rx="80" fill="#E5E7EB"/><path d="M80 80C94.3594 80 106 68.3594 106 54C106 39.6406 94.3594 28 80 28C65.6406 28 54 39.6406 54 54C54 68.3594 65.6406 80 80 80Z" fill="#9CA3AF"/><path d="M117 132C117 110.682 100.318 94 79 94C57.682 94 41 110.682 41 132V136C41 140.418 44.582 144 49 144H109C113.418 144 117 140.418 117 136V132Z" fill="#9CA3AF"/></svg>';
+
+        return 'data:image/svg+xml;base64,' . base64_encode($svg);
+    }
+}
+
+if (!function_exists('formatCadetProfileFieldValue')) {
+    function formatCadetProfileFieldValue($value): string {
+        $text = trim((string)$value);
+        return $text === '' ? 'N/A' : $text;
+    }
+}
+
+if (!function_exists('formatCadetProfileCompanyLabel')) {
+    function formatCadetProfileCompanyLabel(?string $company): string {
+        $company_value = trim((string)$company);
+        if ($company_value === '') {
+            return 'N/A';
+        }
+
+        $company_with_suffix = ['Alpha', 'Bravo', 'Charlie', 'Delta', 'Echo', 'Foxtrot'];
+        return in_array($company_value, $company_with_suffix, true)
+            ? $company_value . ' Company'
+            : $company_value;
+    }
+}
 ?>
 
 <!DOCTYPE html>
@@ -118,12 +155,23 @@ $status_class = $status_classes[$cadet['status']] ?? 'bg-gray-100 text-gray-800'
         .cadet-accent {
             color: #d4af37;
         }
+
+        .profile-action-btn {
+            background: #1d5acc;
+            color: #ffffff;
+            border: 1px solid #1d5acc;
+        }
+
+        .profile-action-btn:hover {
+            background: #1748a6;
+            border-color: #1748a6;
+        }
     </style>
 </head>
 <body class="bg-gray-50 font-sans">
     <?php include 'dashboard_header.php'; ?>
     
-    <div class="main-content ml-64 min-h-screen">
+    <div class="main-content ml-72 min-h-screen">
         <!-- Back Button -->
         <div class="bg-white border-b border-gray-200 px-8 py-4">
             <a href="cadets.php" class="inline-flex items-center text-gray-600 hover:text-gray-900">
@@ -139,8 +187,8 @@ $status_class = $status_classes[$cadet['status']] ?? 'bg-gray-100 text-gray-800'
                     <div class="flex flex-col md:flex-row items-start md:items-center justify-between">
                         <div class="flex items-center space-x-6">
                             <div class="relative">
-                                <div class="w-24 h-24 rounded-full bg-white/20 flex items-center justify-center text-4xl font-bold border-4 border-white/30">
-                                    <i class="fas fa-user-graduate"></i>
+                                <div class="w-24 h-24 rounded-full bg-white/20 flex items-center justify-center overflow-hidden border-4 border-white/30">
+                                    <img src="<?php echo htmlspecialchars(getCadetProfileImageUrl($cadet['profile_image'] ?? '')); ?>" alt="Profile" class="w-full h-full object-cover" />
                                 </div>
                                 <span class="absolute bottom-0 right-0 w-8 h-8 <?php echo $status_class; ?> rounded-full flex items-center justify-center">
                                     <i class="fas fa-shield-alt text-xs"></i>
@@ -155,7 +203,7 @@ $status_class = $status_classes[$cadet['status']] ?? 'bg-gray-100 text-gray-800'
                                 </h1>
                                 <p class="text-white/90 mt-2">
                                     <span class="badge platoon-badge">Platoon <?php echo htmlspecialchars($cadet['platoon']); ?></span>
-                                    <span class="badge company-badge ml-2"><?php echo htmlspecialchars($cadet['company']); ?> Company</span>
+                                    <span class="badge company-badge ml-2"><?php echo htmlspecialchars(formatCadetProfileCompanyLabel($cadet['company'] ?? '')); ?></span>
                                     <span class="badge <?php echo $status_class; ?> ml-2">
                                         <?php echo ucfirst($cadet['status']); ?>
                                     </span>
@@ -169,11 +217,11 @@ $status_class = $status_classes[$cadet['status']] ?? 'bg-gray-100 text-gray-800'
                         <div class="mt-4 md:mt-0">
                             <div class="flex space-x-3">
                                 <a href="cadets.php?action=edit&id=<?php echo $cadet['id']; ?>" 
-                                   class="px-4 py-2 bg-white/20 hover:bg-white/30 text-white rounded-lg transition-colors">
+                                   class="profile-action-btn px-4 py-2 rounded-lg transition-colors">
                                     <i class="fas fa-edit mr-2"></i>Edit Profile
                                 </a>
                                 <a href="cadets.php" 
-                                   class="px-4 py-2 bg-white text-blue-800 hover:bg-gray-100 rounded-lg transition-colors font-medium">
+                                   class="profile-action-btn px-4 py-2 rounded-lg transition-colors font-medium">
                                     <i class="fas fa-arrow-left mr-2"></i>Back to List
                                 </a>
                             </div>
@@ -208,6 +256,13 @@ $status_class = $status_classes[$cadet['status']] ?? 'bg-gray-100 text-gray-800'
                                 
                                 <div class="mb-4">
                                     <div class="card-label">
+                                        <i class="fas fa-venus-mars text-gray-500"></i>Gender
+                                    </div>
+                                    <p class="text-gray-900 font-medium"><?php echo htmlspecialchars(formatCadetProfileFieldValue($cadet['gender'] ?? '')); ?></p>
+                                </div>
+
+                                <div class="mb-4">
+                                    <div class="card-label">
                                         <i class="fas fa-birthday-cake text-gray-500"></i>Date of Birth
                                     </div>
                                     <div class="flex items-center space-x-2">
@@ -218,6 +273,13 @@ $status_class = $status_classes[$cadet['status']] ?? 'bg-gray-100 text-gray-800'
                                             <span class="text-sm text-gray-500">(<?php echo $age; ?> years old)</span>
                                         <?php endif; ?>
                                     </div>
+                                </div>
+
+                                <div class="mb-4">
+                                    <div class="card-label">
+                                        <i class="fas fa-map-pin text-gray-500"></i>Place of Birth
+                                    </div>
+                                    <p class="text-gray-900 font-medium"><?php echo htmlspecialchars(formatCadetProfileFieldValue($cadet['place_of_birth'] ?? '')); ?></p>
                                 </div>
                             </div>
                             
@@ -231,25 +293,65 @@ $status_class = $status_classes[$cadet['status']] ?? 'bg-gray-100 text-gray-800'
                                 
                                 <div class="mb-4">
                                     <div class="card-label">
+                                        <i class="fas fa-phone text-gray-500"></i>Contact Number
+                                    </div>
+                                    <p class="text-gray-900 font-medium"><?php echo htmlspecialchars(formatCadetProfileFieldValue($cadet['cp_number'] ?? '')); ?></p>
+                                </div>
+
+                                <div class="mb-4">
+                                    <div class="card-label">
                                         <i class="fas fa-female text-gray-500"></i>Mother's Name
                                     </div>
-                                    <p class="text-gray-900 font-medium"><?php echo htmlspecialchars($cadet['mothers_name']); ?></p>
+                                    <p class="text-gray-900 font-medium"><?php echo htmlspecialchars(formatCadetProfileFieldValue($cadet['mothers_name'] ?? '')); ?></p>
                                 </div>
                                 
                                 <div class="mb-4">
                                     <div class="card-label">
                                         <i class="fas fa-male text-gray-500"></i>Father's Name
                                     </div>
-                                    <p class="text-gray-900 font-medium"><?php echo htmlspecialchars($cadet['fathers_name']); ?></p>
+                                    <p class="text-gray-900 font-medium"><?php echo htmlspecialchars(formatCadetProfileFieldValue($cadet['fathers_name'] ?? '')); ?></p>
                                 </div>
                             </div>
                         </div>
                         
                         <div class="mt-6 pt-6 border-t border-gray-200">
-                            <div class="card-label">
-                                <i class="fas fa-map-marker-alt text-gray-500"></i>Full Address
+                            <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+                                <div>
+                                    <div class="card-label">
+                                        <i class="fas fa-map-marker-alt text-gray-500"></i>Present Address
+                                    </div>
+                                    <p class="text-gray-900"><?php echo htmlspecialchars(formatCadetProfileFieldValue($cadet['present_address'] ?? '')); ?></p>
+                                </div>
+                                <div>
+                                    <div class="card-label">
+                                        <i class="fas fa-home text-gray-500"></i>Permanent Address
+                                    </div>
+                                    <p class="text-gray-900"><?php echo htmlspecialchars(formatCadetProfileFieldValue($cadet['permanent_address'] ?? '')); ?></p>
+                                </div>
                             </div>
-                            <p class="text-gray-900"><?php echo htmlspecialchars($cadet['full_address']); ?></p>
+                        </div>
+
+                        <div class="mt-6 pt-6 border-t border-gray-200">
+                            <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+                                <div>
+                                    <div class="card-label">
+                                        <i class="fas fa-user-shield text-gray-500"></i>Emergency Contact
+                                    </div>
+                                    <p class="text-gray-900 font-medium"><?php echo htmlspecialchars(formatCadetProfileFieldValue($cadet['emergency_name'] ?? '')); ?></p>
+                                </div>
+                                <div>
+                                    <div class="card-label">
+                                        <i class="fas fa-phone-alt text-gray-500"></i>Emergency Contact Number
+                                    </div>
+                                    <p class="text-gray-900 font-medium"><?php echo htmlspecialchars(formatCadetProfileFieldValue($cadet['emergency_cp'] ?? '')); ?></p>
+                                </div>
+                            </div>
+                            <div class="mt-6">
+                                <div class="card-label">
+                                    <i class="fas fa-map-signs text-gray-500"></i>Emergency Address
+                                </div>
+                                <p class="text-gray-900"><?php echo htmlspecialchars(formatCadetProfileFieldValue($cadet['emergency_address'] ?? '')); ?></p>
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -289,7 +391,7 @@ $status_class = $status_classes[$cadet['status']] ?? 'bg-gray-100 text-gray-800'
                                         </span>
                                     </div>
                                     <div>
-                                        <p class="text-gray-900 font-medium text-lg"><?php echo htmlspecialchars($cadet['company']); ?> Company</p>
+                                        <p class="text-gray-900 font-medium text-lg"><?php echo htmlspecialchars(formatCadetProfileCompanyLabel($cadet['company'] ?? '')); ?></p>
                                         <p class="text-sm text-gray-500">Assigned Company</p>
                                     </div>
                                 </div>
@@ -330,16 +432,16 @@ $status_class = $status_classes[$cadet['status']] ?? 'bg-gray-100 text-gray-800'
                             <div>
                                 <div class="mb-6">
                                     <div class="card-label">
-                                        <i class="fas fa-user-circle text-gray-500"></i>Username
+                                        <i class="fas fa-envelope text-gray-500"></i>Login Email
                                     </div>
-                                    <p class="text-gray-900 font-medium text-lg">@<?php echo htmlspecialchars($cadet['username']); ?></p>
+                                    <p class="text-gray-900 font-medium text-lg"><?php echo htmlspecialchars($cadet['email']); ?></p>
                                 </div>
                                 
                                 <div class="mb-6">
                                     <div class="card-label">
-                                        <i class="fas fa-envelope text-gray-500"></i>Email Address
+                                        <i class="fas fa-phone text-gray-500"></i>Mobile Number
                                     </div>
-                                    <p class="text-gray-900 font-medium text-lg"><?php echo htmlspecialchars($cadet['email']); ?></p>
+                                    <p class="text-gray-900 font-medium text-lg"><?php echo htmlspecialchars(formatCadetProfileFieldValue($cadet['cp_number'] ?? '')); ?></p>
                                 </div>
                             </div>
                             
@@ -533,9 +635,9 @@ $status_class = $status_classes[$cadet['status']] ?? 'bg-gray-100 text-gray-800'
     
     <script>
         // Reset Password Modal Functions
-        function showResetPasswordModal(id, username, type = 'cadet') {
+        function showResetPasswordModal(id, email, type = 'cadet') {
             document.getElementById('resetId').value = id;
-            document.getElementById('resetUsername').textContent = username;
+            document.getElementById('resetUsername').textContent = email;
             document.getElementById('resetPasswordModal').classList.remove('hidden');
         }
         

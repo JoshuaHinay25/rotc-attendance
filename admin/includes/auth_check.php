@@ -74,18 +74,40 @@ function moveToArchive($type, $id, $reason = '') {
             if ($cadet) {
                 // Insert into archive
                 $stmt = $pdo->prepare("INSERT INTO cadet_archives 
-                    (original_id, username, email, password, first_name, last_name, middle_name, 
-                     course, full_address, platoon, company, dob, mothers_name, fathers_name,
-                     profile_image, status, last_login, created_by, deleted_by, reason) 
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+                    (original_id, email, password, first_name, last_name, gender, middle_name,
+                     dob, place_of_birth, cp_number, present_address, permanent_address,
+                     course, company, platoon, mothers_name, fathers_name, emergency_name,
+                     emergency_address, emergency_cp, profile_image, status, last_login,
+                     created_by, deleted_by, reason, deleted_at) 
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())");
                 
                 $stmt->execute([
-                    $cadet['id'], $cadet['username'], $cadet['email'], $cadet['password'],
-                    $cadet['first_name'], $cadet['last_name'], $cadet['middle_name'],
-                    $cadet['course'], $cadet['full_address'], $cadet['platoon'], $cadet['company'],
-                    $cadet['dob'], $cadet['mothers_name'], $cadet['fathers_name'],
-                    $cadet['profile_image'], $cadet['status'], $cadet['last_login'],
-                    $cadet['created_by'], $deleted_by, $reason
+                    $cadet['id'],
+                    $cadet['email'] ?? '',
+                    $cadet['password'] ?? '',
+                    $cadet['first_name'] ?? '',
+                    $cadet['last_name'] ?? '',
+                    $cadet['gender'] ?? null,
+                    $cadet['middle_name'] ?? '',
+                    $cadet['dob'] ?? null,
+                    $cadet['place_of_birth'] ?? null,
+                    $cadet['cp_number'] ?? null,
+                    $cadet['present_address'] ?? null,
+                    $cadet['permanent_address'] ?? null,
+                    $cadet['course'] ?? '',
+                    $cadet['company'] ?? '',
+                    $cadet['platoon'] ?? '',
+                    $cadet['mothers_name'] ?? '',
+                    $cadet['fathers_name'] ?? '',
+                    $cadet['emergency_name'] ?? null,
+                    $cadet['emergency_address'] ?? null,
+                    $cadet['emergency_cp'] ?? null,
+                    $cadet['profile_image'] ?? null,
+                    $cadet['status'] ?? 'pending',
+                    $cadet['last_login'] ?? null,
+                    $cadet['created_by'] ?? null,
+                    $deleted_by,
+                    $reason
                 ]);
                 
                 // Delete from original table
@@ -165,18 +187,37 @@ function restoreFromArchive($type, $archive_id) {
             if ($cadet) {
                 // Insert back into cadet_accounts table
                 $stmt = $pdo->prepare("INSERT INTO cadet_accounts 
-                    (username, email, password, first_name, last_name, middle_name, 
-                     course, full_address, platoon, company, dob, mothers_name, fathers_name,
-                     profile_image, status, last_login, created_by, created_at, updated_at) 
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())");
+                    (email, password, first_name, last_name, gender, middle_name,
+                     course, platoon, company, dob, place_of_birth, cp_number,
+                     present_address, permanent_address, mothers_name, fathers_name,
+                     emergency_name, emergency_address, emergency_cp, profile_image,
+                     status, last_login, created_by, created_at, updated_at) 
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())");
                 
                 $stmt->execute([
-                    $cadet['username'], $cadet['email'], $cadet['password'],
-                    $cadet['first_name'], $cadet['last_name'], $cadet['middle_name'],
-                    $cadet['course'], $cadet['full_address'], $cadet['platoon'], $cadet['company'],
-                    $cadet['dob'], $cadet['mothers_name'], $cadet['fathers_name'],
-                    $cadet['profile_image'], $cadet['status'], $cadet['last_login'],
-                    $cadet['created_by']
+                    $cadet['email'] ?? '',
+                    $cadet['password'] ?? '',
+                    $cadet['first_name'] ?? '',
+                    $cadet['last_name'] ?? '',
+                    $cadet['gender'] ?? null,
+                    $cadet['middle_name'] ?? '',
+                    $cadet['course'] ?? '',
+                    $cadet['platoon'] ?? '',
+                    $cadet['company'] ?? '',
+                    !empty($cadet['dob']) ? $cadet['dob'] : null,
+                    $cadet['place_of_birth'] ?? null,
+                    $cadet['cp_number'] ?? null,
+                    $cadet['present_address'] ?? null,
+                    $cadet['permanent_address'] ?? null,
+                    $cadet['mothers_name'] ?? '',
+                    $cadet['fathers_name'] ?? '',
+                    $cadet['emergency_name'] ?? null,
+                    $cadet['emergency_address'] ?? null,
+                    $cadet['emergency_cp'] ?? null,
+                    $cadet['profile_image'] ?? null,
+                    $cadet['status'] ?? 'pending',
+                    $cadet['last_login'] ?? null,
+                    $cadet['created_by'] ?? null
                 ]);
                 
                 // Delete from archive

@@ -8,8 +8,9 @@ if (session_status() === PHP_SESSION_NONE) {
 
 // Check if user is logged in
 if (isset($_SESSION['admin_id']) && !empty($_SESSION['admin_id'])) {
-    if (file_exists('admin/dashboard.php')) {
-        header('Location: admin/dashboard.php');
+    $landingPath = getAdminLandingPath($pdo, (int) $_SESSION['admin_id']);
+    if (file_exists($landingPath)) {
+        header('Location: ' . $landingPath);
         exit();
     }
 }

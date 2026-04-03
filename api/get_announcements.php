@@ -29,13 +29,6 @@ try {
     $where_clauses = ["a.status = 'published'"];
     $params = [];
     
-    // Filter by target audience based on user type
-    if ($user_type === 'cadet') {
-        $where_clauses[] = "(a.target_audience IN ('all', 'cadets', 'both'))";
-    } elseif ($user_type === 'mp') {
-        $where_clauses[] = "(a.target_audience IN ('all', 'mp', 'both'))";
-    }
-    
     // Filter by recent (last 7 days) for dashboard
     if ($filter_type === 'recent') {
         $where_clauses[] = "a.announcement_date >= DATE_SUB(CURDATE(), INTERVAL 7 DAY)";
@@ -60,12 +53,6 @@ try {
                 AND arl.user_id = ? AND arl.user_type = ?
             $where_sql
             ORDER BY 
-                CASE a.priority
-                    WHEN 'urgent' THEN 1
-                    WHEN 'high' THEN 2
-                    WHEN 'medium' THEN 3
-                    WHEN 'low' THEN 4
-                END,
                 a.announcement_date DESC,
                 a.announcement_time DESC
         ";
@@ -79,12 +66,6 @@ try {
             LEFT JOIN admins ad ON a.created_by = ad.id
             $where_sql
             ORDER BY 
-                CASE a.priority
-                    WHEN 'urgent' THEN 1
-                    WHEN 'high' THEN 2
-                    WHEN 'medium' THEN 3
-                    WHEN 'low' THEN 4
-                END,
                 a.announcement_date DESC,
                 a.announcement_time DESC
         ";
@@ -119,8 +100,6 @@ try {
             'location' => $ann['location'] ?? '',
             'dress_code' => $ann['dress_code'] ?? '',
             'notes' => $ann['notes'] ?? '',
-            'target_audience' => $ann['target_audience'],
-            'priority' => $ann['priority'],
             'status' => $is_expired ? 'expired' : $ann['status'],
             'created_by_name' => $ann['creator_name'] ?? 'Admin',
             'created_at' => $ann['created_at'],
@@ -147,8 +126,7 @@ try {
     error_log("Get Announcements Error: " . $e->getMessage());
     echo json_encode([
         'success' => false,
-        'message' => 'Failed to fetch announcements',
-        'error' => $e->getMessage()
+        'message' => 'Failed to fetch announcements'
     ]);
 }
 ?>

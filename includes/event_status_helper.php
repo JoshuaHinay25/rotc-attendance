@@ -20,6 +20,8 @@ if (!function_exists('getAutomaticEventStatus')) {
             $end_timestamp = strtotime('+1 day', $end_timestamp);
         }
 
+        // For display purposes, we want to show "ongoing" during the event
+        // But we also need to consider the late threshold for attendance
         if ($current_timestamp >= $end_timestamp) {
             return 'completed';
         }
@@ -29,6 +31,64 @@ if (!function_exists('getAutomaticEventStatus')) {
         }
 
         return 'scheduled';
+    }
+}
+
+if (!function_exists('isCheckInAllowed')) {
+    function isCheckInAllowed($event_date, $start_time, $early_checkin_minutes = 60) {
+        $current_timestamp = time();
+        $start_timestamp = strtotime($event_date . ' ' . $start_time);
+        $early_checkin_seconds = $early_checkin_minutes * 60;
+        
+        // Allow check-in from (start_time - early_checkin_minutes) until event ends
+        $checkin_start_timestamp = $start_timestamp - $early_checkin_seconds;
+        
+        return $current_timestamp >= $checkin_start_timestamp;
+    }
+}
+
+if (!function_exists('normalizeAttendanceWindowMinutes')) {
+    function normalizeAttendanceWindowMinutes($value, int $default = 30): int {
+        $minutes = is_numeric($value) ? (int)$value : $default;
+        if ($minutes < 0 || $minutes > 60) {
+            return $default;
+        }
+        return $minutes;
+    }
+}
+
+if (!function_exists('isLateCheckIn')) {
+    function isLateCheckIn($check_in_time, $event_date, $start_time, $late_threshold = 30) {
+        $check_in_timestamp = strtotime($check_in_time);
+        $start_timestamp = strtotime($event_date . ' ' . $start_time);
+        $late_threshold_seconds = normalizeAttendanceWindowMinutes($late_threshold, 30) * 60;
+        
+        // Consider late if check-in time is after (start_time + late_threshold)
+        return $check_in_timestamp > ($start_timestamp + $late_threshold_seconds);
+    }
+}
+
+if (!function_exists('getEventLateThresholdMinutes')) {
+    function getEventLateThresholdMinutes(array $event, int $fallback = 30): int {
+        $default = normalizeAttendanceWindowMinutes($fallback, 30);
+        return normalizeAttendanceWindowMinutes($event['late_threshold'] ?? null, $default);
+    }
+}
+
+if (!function_exists('getEventEarlyCheckinMinutes')) {
+    function getEventEarlyCheckinMinutes(array $event, int $fallback = 60): int {
+        $default = normalizeAttendanceWindowMinutes($fallback, 60);
+        return normalizeAttendanceWindowMinutes($event['early_checkin_minutes'] ?? null, $default);
+    }
+}
+
+if (!function_exists('isCheckInLateForEvent')) {
+    function isCheckInLateForEvent($check_in_time, array $event, int $fallback_threshold = 30): bool {
+        $event_date = $event['event_date'] ?? date('Y-m-d');
+        $start_time = $event['start_time'] ?? '00:00:00';
+        $late_threshold = getEventLateThresholdMinutes($event, $fallback_threshold);
+
+        return isLateCheckIn($check_in_time, $event_date, $start_time, $late_threshold);
     }
 }
 
@@ -137,3 +197,4 @@ if (!function_exists('ensureEventStatusesAreCurrent')) {
         return $last_result;
     }
 }
+?>

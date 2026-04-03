@@ -115,7 +115,7 @@ $status_class = $status_classes[$mp['status']] ?? 'bg-gray-100 text-gray-800';
 <body class="bg-gray-50 font-sans">
     <?php include 'dashboard_header.php'; ?>
     
-    <div class="main-content ml-64 min-h-screen">
+    <div class="main-content ml-72 min-h-screen">
         <!-- Back Button -->
         <div class="bg-white border-b border-gray-200 px-8 py-4">
             <a href="mp_accounts.php" class="inline-flex items-center text-gray-600 hover:text-gray-900">

@@ -30,6 +30,20 @@ function sendResponse($success, $message, $data = []) {
     exit();
 }
 
+function normalizeNullableText($value) {
+    if ($value === null) {
+        return null;
+    }
+
+    $trimmed = trim((string)$value);
+    return $trimmed === '' ? null : $trimmed;
+}
+
+function isValidDateString($value) {
+    $date = DateTime::createFromFormat('Y-m-d', (string)$value);
+    return $date && $date->format('Y-m-d') === (string)$value;
+}
+
 // Check if it's a POST request
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     http_response_code(405);
@@ -72,16 +86,29 @@ try {
         throw new Exception('Invalid user type. Must be "cadet" or "mp"');
     }
 
-    // Validate required fields based on user type
-    $requiredFields = [
-        'username', 'email', 'password', 'first_name', 'last_name'
-    ];
+    if (isset($input['email'])) {
+        $input['email'] = strtolower(trim((string)$input['email']));
+    }
 
-    // Both cadet and mp tables require these fields in your schema.
-    $requiredFields = array_merge($requiredFields, [
-        'course', 'full_address', 'platoon', 'company', 'dob',
-        'mothers_name', 'fathers_name'
-    ]);
+    if ($userType === 'cadet') {
+        if (!isset($input['present_address']) && isset($input['full_address'])) {
+            $input['present_address'] = $input['full_address'];
+        }
+        if (!isset($input['permanent_address']) && isset($input['full_address'])) {
+            $input['permanent_address'] = $input['full_address'];
+        }
+
+        $requiredFields = [
+            'email', 'password', 'first_name', 'last_name',
+            'course', 'platoon', 'company', 'dob'
+        ];
+    } else {
+        $requiredFields = [
+            'username', 'email', 'password', 'first_name', 'last_name',
+            'course', 'full_address', 'platoon', 'company', 'dob',
+            'mothers_name', 'fathers_name'
+        ];
+    }
 
     $missingFields = [];
     foreach ($requiredFields as $field) {
@@ -99,14 +126,41 @@ try {
         throw new Exception('Invalid email format');
     }
 
-    // Validate username
-    if (!preg_match('/^[a-zA-Z0-9_]{3,20}$/', $input['username'])) {
+    // Validate username only for legacy MP registration.
+    if ($userType === 'mp' && !preg_match('/^[a-zA-Z0-9_]{3,20}$/', $input['username'])) {
         throw new Exception('Username must be 3-20 characters and can only contain letters, numbers, and underscore');
     }
 
     // Validate password strength
     if (strlen($input['password']) < 8) {
         throw new Exception('Password must be at least 8 characters');
+    }
+
+    if ($userType === 'cadet') {
+        $allowedGenders = ['Male', 'Female'];
+        $allowedPlatoons = ['1', '2', '3'];
+        $allowedCompanies = [
+            'Alpha', 'Bravo', 'Charlie', 'Delta', 'Echo', 'Foxtrot',
+            'HQ', 'SPONSORS', 'MEDICS', 'MP'
+        ];
+
+        $gender = normalizeNullableText($input['gender'] ?? null);
+        if ($gender !== null && !in_array($gender, $allowedGenders, true)) {
+            throw new Exception('Invalid gender value');
+        }
+        $input['gender'] = $gender;
+
+        if (!in_array((string)$input['platoon'], $allowedPlatoons, true)) {
+            throw new Exception('Invalid platoon value');
+        }
+
+        if (!in_array((string)$input['company'], $allowedCompanies, true)) {
+            throw new Exception('Invalid company value');
+        }
+
+        if (!isValidDateString($input['dob'])) {
+            throw new Exception('Invalid date of birth format');
+        }
     }
 
     // Hash password
@@ -126,11 +180,16 @@ try {
     }
 
     // Check if user exists
-    $checkStmt = $pdo->prepare("SELECT id FROM $table WHERE username = ? OR email = ?");
-    $checkStmt->execute([$input['username'], $input['email']]);
+    if ($userType === 'cadet') {
+        $checkStmt = $pdo->prepare("SELECT id FROM $table WHERE email = ?");
+        $checkStmt->execute([$input['email']]);
+    } else {
+        $checkStmt = $pdo->prepare("SELECT id FROM $table WHERE username = ? OR email = ?");
+        $checkStmt->execute([$input['username'], $input['email']]);
+    }
 
     if ($checkStmt->fetch()) {
-        throw new Exception('Username or email already exists');
+        throw new Exception($userType === 'cadet' ? 'Email already exists' : 'Username or email already exists');
     }
 
     // Begin transaction
@@ -142,13 +201,15 @@ try {
     // Prepare SQL based on user type
     if ($userType === 'cadet') {
         $sql = "INSERT INTO cadet_accounts (
-            username, email, password, first_name, last_name, middle_name,
-            course, full_address, platoon, company, dob, mothers_name,
-            fathers_name, status, created_at
+            email, password, first_name, last_name, gender, middle_name,
+            course, platoon, company, dob, place_of_birth, cp_number,
+            present_address, permanent_address, mothers_name, fathers_name,
+            emergency_name, emergency_address, emergency_cp, status, created_at
         ) VALUES (
-            :username, :email, :password, :first_name, :last_name, :middle_name,
-            :course, :full_address, :platoon, :company, :dob, :mothers_name,
-            :fathers_name, :status, NOW()
+            :email, :password, :first_name, :last_name, :gender, :middle_name,
+            :course, :platoon, :company, :dob, :place_of_birth, :cp_number,
+            :present_address, :permanent_address, :mothers_name, :fathers_name,
+            :emergency_name, :emergency_address, :emergency_cp, :status, NOW()
         )";
     } else {
         $sql = "INSERT INTO mp_accounts (
@@ -164,23 +225,47 @@ try {
 
     $stmt = $pdo->prepare($sql);
 
-    // Common parameters
-    $params = [
-        ':username' => $input['username'],
-        ':email' => $input['email'],
-        ':password' => $hashedPassword,
-        ':first_name' => $input['first_name'],
-        ':last_name' => $input['last_name'],
-        ':middle_name' => isset($input['middle_name']) && !empty($input['middle_name']) ? $input['middle_name'] : null,
-        ':course' => $input['course'],
-        ':full_address' => $input['full_address'],
-        ':platoon' => $input['platoon'],
-        ':company' => $input['company'],
-        ':dob' => $input['dob'],
-        ':mothers_name' => $input['mothers_name'],
-        ':fathers_name' => $input['fathers_name'],
-        ':status' => $status,
-    ];
+    if ($userType === 'cadet') {
+        $params = [
+            ':email' => $input['email'],
+            ':password' => $hashedPassword,
+            ':first_name' => trim((string)$input['first_name']),
+            ':last_name' => trim((string)$input['last_name']),
+            ':gender' => $input['gender'],
+            ':middle_name' => normalizeNullableText($input['middle_name'] ?? null),
+            ':course' => trim((string)$input['course']),
+            ':platoon' => (string)$input['platoon'],
+            ':company' => trim((string)$input['company']),
+            ':dob' => $input['dob'],
+            ':place_of_birth' => normalizeNullableText($input['place_of_birth'] ?? null),
+            ':cp_number' => normalizeNullableText($input['cp_number'] ?? null),
+            ':present_address' => normalizeNullableText($input['present_address'] ?? null),
+            ':permanent_address' => normalizeNullableText($input['permanent_address'] ?? null),
+            ':mothers_name' => normalizeNullableText($input['mothers_name'] ?? null),
+            ':fathers_name' => normalizeNullableText($input['fathers_name'] ?? null),
+            ':emergency_name' => normalizeNullableText($input['emergency_name'] ?? null),
+            ':emergency_address' => normalizeNullableText($input['emergency_address'] ?? null),
+            ':emergency_cp' => normalizeNullableText($input['emergency_cp'] ?? null),
+            ':status' => $status,
+        ];
+    } else {
+        $params = [
+            ':username' => $input['username'],
+            ':email' => $input['email'],
+            ':password' => $hashedPassword,
+            ':first_name' => $input['first_name'],
+            ':last_name' => $input['last_name'],
+            ':middle_name' => isset($input['middle_name']) && !empty($input['middle_name']) ? $input['middle_name'] : null,
+            ':course' => $input['course'],
+            ':full_address' => $input['full_address'],
+            ':platoon' => $input['platoon'],
+            ':company' => $input['company'],
+            ':dob' => $input['dob'],
+            ':mothers_name' => $input['mothers_name'],
+            ':fathers_name' => $input['fathers_name'],
+            ':status' => $status,
+        ];
+    }
 
     if (!$stmt->execute($params)) {
         throw new Exception('Failed to create account');
@@ -209,7 +294,7 @@ try {
 
     // Check for duplicate entry
     if (isset($e->errorInfo[1]) && $e->errorInfo[1] == 1062) {
-        sendResponse(false, 'Username or email already exists');
+        sendResponse(false, $userType === 'cadet' ? 'Email already exists' : 'Username or email already exists');
     } else {
         sendResponse(false, 'Database error occurred. Please try again.');
     }

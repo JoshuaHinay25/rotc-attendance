@@ -28,6 +28,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $errors[] = "Email is required";
     } elseif (!validate_email($email)) {
         $errors[] = "Please enter a valid email address";
+    } else {
+        // Additional email validation to check if email domain exists
+        $email_domain = substr(strrchr($email, "@"), 1);
+        if (!checkdnsrr($email_domain, 'MX') && !checkdnsrr($email_domain, 'A')) {
+            $errors[] = "The email domain does not appear to be valid. Please use a valid email address.";
+        }
+        
+        // Check if email is from allowed domains (optional - you can customize this)
+        $allowed_domains = ['gmail.com', 'yahoo.com', 'hotmail.com', 'outlook.com', 'bisu.edu.ph'];
+        if (!in_array($email_domain, $allowed_domains)) {
+            // This is optional - you can remove this if you want to allow any domain
+            // $errors[] = "Please use a valid email address from: " . implode(', ', $allowed_domains);
+        }
     }
     
     if (empty($full_name)) {
@@ -64,6 +77,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($check_stmt->rowCount() > 0) {
                 $errors[] = "Username or email already exists";
             } else {
+                // Additional email verification - Check if email is actually deliverable
+                // This is optional and requires additional setup
+                /*
+                if (!verify_email_exists($email)) {
+                    $errors[] = "The email address does not appear to be valid. Please check and try again.";
+                } else {
+                */
+                
                 // Hash password
                 $hashed_password = password_hash($password, PASSWORD_DEFAULT);
                 
@@ -86,10 +107,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 // Log the registration
                 logActivity('admin_registered', "New admin registered: {$username} (ID: {$admin_id})", $admin_id);
                 
+                // Send verification email (optional)
+                // sendVerificationEmail($email, $username);
+                
                 // Redirect to login with pending message
                 $_SESSION['registration_success'] = 'Registration submitted successfully! Your account is pending approval by an administrator.';
                 header('Location: login.php?success=' . urlencode('Registration submitted successfully! Your account is pending approval by an administrator.'));
                 exit();
+                // }
             }
             
         } catch (PDOException $e) {
@@ -116,7 +141,54 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     exit();
 }
 
-// Helper function to log activity (simplified version)
+/**
+ * Advanced email validation to check if domain has MX records
+ * 
+ * @param string $email
+ * @return bool
+ */
+function validate_email_domain($email) {
+    $domain = substr(strrchr($email, "@"), 1);
+    
+    // Check if domain has MX records
+    if (checkdnsrr($domain, 'MX')) {
+        return true;
+    }
+    
+    // Fallback to check A records
+    if (checkdnsrr($domain, 'A')) {
+        return true;
+    }
+    
+    return false;
+}
+
+/**
+ * Optional: Check if email actually exists using SMTP (more advanced)
+ * Note: This requires additional configuration and may slow down registration
+ * 
+ * @param string $email
+ * @return bool
+ */
+function verify_email_exists($email) {
+    // This is a simplified version - for production, consider using a library
+    // or service like ZeroBounce, NeverBounce, etc.
+    
+    $domain = substr(strrchr($email, "@"), 1);
+    
+    // Get MX records
+    $mx_records = [];
+    if (!getmxrr($domain, $mx_records)) {
+        return false;
+    }
+    
+    // You could implement SMTP validation here
+    // But it's complex and may slow down registration
+    
+    return true;
+}
+
+// Helper function to log activity
 function logActivity($action, $details = '', $admin_id = null) {
     global $pdo;
     try {

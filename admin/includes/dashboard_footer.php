@@ -11,13 +11,13 @@
             
             sidebar.classList.toggle('collapsed');
             if (sidebar.classList.contains('collapsed')) {
-                mainContent.classList.remove('ml-64');
+                mainContent.classList.remove('ml-72');
                 mainContent.classList.add('ml-20');
                 document.querySelector('.sidebar i.fa-chevron-left').classList.remove('fa-chevron-left');
                 document.querySelector('.sidebar i.fa-chevron-left').classList.add('fa-chevron-right');
             } else {
                 mainContent.classList.remove('ml-20');
-                mainContent.classList.add('ml-64');
+                mainContent.classList.add('ml-72');
                 document.querySelector('.sidebar i.fa-chevron-right').classList.remove('fa-chevron-right');
                 document.querySelector('.sidebar i.fa-chevron-right').classList.add('fa-chevron-left');
             }

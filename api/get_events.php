@@ -6,6 +6,7 @@ header('Access-Control-Allow-Methods: GET, OPTIONS');
 header('Access-Control-Allow-Headers: Content-Type, Authorization');
 
 require_once '../config/database.php';
+require_once '../includes/event_attendance_api_helper.php';
 
 // Handle preflight OPTIONS request
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
@@ -49,16 +50,24 @@ try {
             SELECT 
                 e.*,
                 a.full_name as creator_name,
+                eas.id as attendance_summary_id,
                 eas.check_in_time,
                 eas.check_in_status,
+                eas.is_late_check_in,
                 eas.check_out_time,
                 eas.check_out_status,
+                eas.is_early_check_out,
+                eas.remarks,
+                eas.total_duration_minutes,
                 CASE 
+                    WHEN e.status = 'cancelled' THEN 'cancelled'
                     WHEN NOW() < CONCAT(e.event_date, ' ', e.start_time) THEN 'upcoming'
-                    WHEN NOW() > CONCAT(e.event_date, ' ', e.end_time) AND e.end_time >= e.start_time THEN 'ended'
-                    WHEN NOW() > DATE_ADD(CONCAT(e.event_date, ' ', e.end_time), INTERVAL 1 DAY) AND e.end_time < e.start_time THEN 'ended'
-                    WHEN e.status = 'ongoing' THEN 'ongoing'
-                    ELSE e.status
+                    WHEN NOW() BETWEEN CONCAT(e.event_date, ' ', e.start_time) AND
+                        CASE
+                            WHEN e.end_time >= e.start_time THEN CONCAT(e.event_date, ' ', e.end_time)
+                            ELSE DATE_ADD(CONCAT(e.event_date, ' ', e.end_time), INTERVAL 1 DAY)
+                        END THEN 'ongoing'
+                    ELSE 'ended'
                 END as event_state
             FROM events e
             LEFT JOIN admins a ON e.created_by = a.id
@@ -121,14 +130,7 @@ try {
         
         // Add attendance data if available
         if ($cadet_id > 0) {
-            $formatted_event['user_attendance'] = [
-                'checked_in' => !empty($event['check_in_time']),
-                'check_in_time' => $event['check_in_time'],
-                'check_in_status' => $event['check_in_status'],
-                'checked_out' => !empty($event['check_out_time']),
-                'check_out_time' => $event['check_out_time'],
-                'check_out_status' => $event['check_out_status'],
-            ];
+            $formatted_event['user_attendance'] = buildCadetAttendancePayloadForApi($event);
             $formatted_event['event_state'] = $event['event_state'] ?? $event['status'];
         }
         

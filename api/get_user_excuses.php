@@ -17,7 +17,7 @@ try {
         $sql = "SELECT ce.*, ca.first_name, ca.last_name, 
                 CONCAT(ca.first_name, ' ', ca.last_name) as full_name
                 FROM cadet_excuses ce
-                JOIN cadet_accounts ca ON ce.cadet_id = ca.id
+                JOIN cadet_accounts ca ON ce.cadet_id = ca.id AND ca.is_archived = 0
                 WHERE ce.cadet_id = ? AND (ce.is_archived IS NULL OR ce.is_archived = FALSE)";
         $params = [$userId];
         

@@ -6,6 +6,7 @@ header('Access-Control-Allow-Methods: GET, OPTIONS');
 header('Access-Control-Allow-Headers: Content-Type, Authorization');
 
 require_once '../config/database.php';
+require_once '../includes/event_attendance_api_helper.php';
 
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
     http_response_code(200);
@@ -32,12 +33,25 @@ try {
             SELECT 
                 e.*,
                 a.full_name as creator_name,
+                eas.id as attendance_summary_id,
                 eas.check_in_time,
                 eas.check_in_status,
+                eas.is_late_check_in,
                 eas.check_out_time,
                 eas.check_out_status,
+                eas.is_early_check_out,
                 eas.remarks,
-                eas.total_duration_minutes
+                eas.total_duration_minutes,
+                CASE 
+                    WHEN e.status = 'cancelled' THEN 'cancelled'
+                    WHEN NOW() < CONCAT(e.event_date, ' ', e.start_time) THEN 'upcoming'
+                    WHEN NOW() BETWEEN CONCAT(e.event_date, ' ', e.start_time) AND
+                        CASE
+                            WHEN e.end_time >= e.start_time THEN CONCAT(e.event_date, ' ', e.end_time)
+                            ELSE DATE_ADD(CONCAT(e.event_date, ' ', e.end_time), INTERVAL 1 DAY)
+                        END THEN 'ongoing'
+                    ELSE 'ended'
+                END as event_state
             FROM events e
             LEFT JOIN admins a ON e.created_by = a.id
             LEFT JOIN event_attendance_summary eas ON e.id = eas.event_id AND eas.cadet_id = ?
@@ -49,7 +63,17 @@ try {
         $sql = "
             SELECT 
                 e.*,
-                a.full_name as creator_name
+                a.full_name as creator_name,
+                CASE 
+                    WHEN e.status = 'cancelled' THEN 'cancelled'
+                    WHEN NOW() < CONCAT(e.event_date, ' ', e.start_time) THEN 'upcoming'
+                    WHEN NOW() BETWEEN CONCAT(e.event_date, ' ', e.start_time) AND
+                        CASE
+                            WHEN e.end_time >= e.start_time THEN CONCAT(e.event_date, ' ', e.end_time)
+                            ELSE DATE_ADD(CONCAT(e.event_date, ' ', e.end_time), INTERVAL 1 DAY)
+                        END THEN 'ongoing'
+                    ELSE 'ended'
+                END as event_state
             FROM events e
             LEFT JOIN admins a ON e.created_by = a.id
             WHERE e.id = ? AND e.deleted_at IS NULL
@@ -81,6 +105,7 @@ try {
         'time_formatted' => $start_time->format('g:i A') . ' - ' . $end_time->format('g:i A'),
         'location' => $event['location'] ?? 'TBA',
         'status' => $event['status'],
+        'event_state' => $event['event_state'] ?? $event['status'],
         'check_out_enabled' => (bool)$event['check_out_enabled'],
         'qr_in_path' => $event['qr_in_path'] ? '../assets/qrcodes/events/' . $event['qr_in_path'] : null,
         'qr_out_path' => $event['qr_out_path'] ? '../assets/qrcodes/events/' . $event['qr_out_path'] : null,
@@ -89,17 +114,8 @@ try {
     ];
     
     // Add attendance data if available
-    if ($cadet_id > 0 && isset($event['check_in_time'])) {
-        $formatted_event['user_attendance'] = [
-            'checked_in' => !empty($event['check_in_time']),
-            'check_in_time' => $event['check_in_time'],
-            'check_in_status' => $event['check_in_status'],
-            'checked_out' => !empty($event['check_out_time']),
-            'check_out_time' => $event['check_out_time'],
-            'check_out_status' => $event['check_out_status'],
-            'duration' => $event['total_duration_minutes'],
-            'remarks' => $event['remarks'],
-        ];
+    if ($cadet_id > 0) {
+        $formatted_event['user_attendance'] = buildCadetAttendancePayloadForApi($event);
     }
     
     echo json_encode([

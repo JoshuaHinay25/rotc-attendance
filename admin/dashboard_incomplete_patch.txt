@@ -1,0 +1,37 @@
+PATCH 1 - Status Config (around line 550):
+Find:
+'late' => ['bg' => 'bg-amber-100', 'text' => 'text-amber-700', 'icon' => 'clock', 'label' => 'Late'],
+'absent' => ['bg' => 'bg-rose-100', 'text' => 'text-rose-700', 'icon' => 'times-circle', 'label' => 'Absent'],
+
+Replace with:
+'late' => ['bg' => 'bg-amber-100', 'text' => 'text-amber-700', 'icon' => 'clock', 'label' => 'Late'],
+'incomplete' => ['bg' => 'bg-orange-100', 'text' => 'text-orange-700', 'icon' => 'hourglass-half', 'label' => 'Incomplete'],
+'absent' => ['bg' => 'bg-rose-100', 'text' => 'text-rose-700', 'icon' => 'times-circle', 'label' => 'Absent'],
+
+PATCH 2 - Count Variables (around line 580):
+Find:
+$lateCount = count(array_filter($recentAttendance, function($record) { 
+    return ($record['attendance_status'] ?? '') === 'late'; 
+}));
+$absentCount = count(array_filter($recentAttendance, function($record) { 
+    return ($record['attendance_status'] ?? '') === 'absent';
+
+Replace with:
+$lateCount = count(array_filter($recentAttendance, function($record) { 
+    return ($record['attendance_status'] ?? '') === 'late'; 
+}));
+$incompleteCount = count(array_filter($recentAttendance, function($record) { 
+    return ($record['attendance_status'] ?? '') === 'incomplete'; 
+}));
+$absentCount = count(array_filter($recentAttendance, function($record) { 
+    return ($record['attendance_status'] ?? '') === 'absent';
+
+PATCH 3 - Display Summary (around line 590):
+Find:
+<span><i class="fas fa-clock text-amber-500 mr-1"></i> Late: <span class="font-medium text-gray-900"><?php echo $lateCount; ?></span></span>
+<span><i class="fas fa-times-circle text-rose-500 mr-1"></i> Absent: <span class="font-medium text-gray-900"><?php echo $absentCount; ?></span></span>
+
+Replace with:
+<span><i class="fas fa-clock text-amber-500 mr-1"></i> Late: <span class="font-medium text-gray-900"><?php echo $lateCount; ?></span></span>
+<span><i class="fas fa-hourglass-half text-orange-500 mr-1"></i> Incomplete: <span class="font-medium text-gray-900"><?php echo $incompleteCount; ?></span></span>
+<span><i class="fas fa-times-circle text-rose-500 mr-1"></i> Absent: <span class="font-medium text-gray-900"><?php echo $absentCount; ?></span></span>

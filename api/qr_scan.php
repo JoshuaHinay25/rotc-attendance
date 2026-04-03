@@ -6,7 +6,22 @@ header('Access-Control-Allow-Methods: POST, OPTIONS');
 header('Access-Control-Allow-Headers: Content-Type, Authorization');
 
 require_once '../config/database1.php';
+require_once '../includes/event_status_helper.php';
 require_once '../includes/qr_attendance_helper.php';
+
+function getApiEventTimeWindow($event_date, $start_time, $end_time): array {
+    $start_timestamp = strtotime($event_date . ' ' . $start_time);
+    $end_timestamp = strtotime($event_date . ' ' . $end_time);
+
+    if ($end_timestamp <= $start_timestamp) {
+        $end_timestamp = strtotime('+1 day', $end_timestamp);
+    }
+
+    return [
+        'start' => $start_timestamp,
+        'end' => $end_timestamp
+    ];
+}
 
 // Handle preflight OPTIONS request
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
@@ -82,21 +97,42 @@ try {
         echo json_encode(['success' => false, 'message' => 'Event no longer exists']);
         exit();
     }
-    
-    if ($qr_type === 'in' && $event['event_state'] === 'ended') {
-        echo json_encode(['success' => false, 'message' => 'Event has already ended. Check-in is no longer allowed.']);
-        exit();
+
+    $qr_payload = $qr_info['data'] ?? [];
+    $late_threshold = getEventLateThresholdMinutes($event, isset($qr_payload['late_threshold']) ? (int)$qr_payload['late_threshold'] : 30);
+    $early_checkin_minutes = getEventEarlyCheckinMinutes($event, isset($qr_payload['early_checkin_minutes']) ? (int)$qr_payload['early_checkin_minutes'] : 60);
+    $event_window = getApiEventTimeWindow($event['event_date'], $event['start_time'], $event['end_time']);
+    $allowed_checkin_start = $event_window['start'] - ($early_checkin_minutes * 60);
+    $now_timestamp = time();
+
+    if ($qr_type === 'in') {
+        if ($now_timestamp < $allowed_checkin_start) {
+            $minutes_until = max(1, (int)ceil(($allowed_checkin_start - $now_timestamp) / 60));
+            echo json_encode([
+                'success' => false,
+                'message' => "Check-in is not allowed yet. It opens {$early_checkin_minutes} minutes before the event starts. Please try again in {$minutes_until} minute(s)."
+            ]);
+            exit();
+        }
+
+        if (($event['status'] ?? '') === 'completed' || $now_timestamp >= $event_window['end']) {
+            echo json_encode(['success' => false, 'message' => 'Event has already ended. Check-in is no longer allowed.']);
+            exit();
+        }
     }
-    
-    if ($qr_type === 'in' && $event['event_state'] === 'not_started') {
-        echo json_encode(['success' => false, 'message' => 'Event has not started yet']);
-        exit();
-    }
-    
+
     // Check if check-out is enabled for this event
     if ($qr_type === 'out' && !$event['check_out_enabled']) {
         echo json_encode(['success' => false, 'message' => 'Check-out is not enabled for this event']);
         exit();
+    }
+
+    if ($qr_type === 'out') {
+        $grace_period_end = $event_window['end'] + (7 * 24 * 60 * 60);
+        if ($now_timestamp > $grace_period_end) {
+            echo json_encode(['success' => false, 'message' => 'Check-out grace period has expired (7 days after event).']);
+            exit();
+        }
     }
     
     // Begin transaction
@@ -114,6 +150,41 @@ try {
     if (!$cadet) {
         $pdo->rollBack();
         echo json_encode(['success' => false, 'message' => 'Invalid or unapproved cadet account']);
+        exit();
+    }
+
+    // Block scans when an approved excuse exists for this event and cadet
+    $excuse_stmt = $pdo->prepare("
+        SELECT id, status
+        FROM cadet_excuses
+        WHERE cadet_id = ? 
+          AND event_id = ? 
+          AND status = 'approved'
+          AND (is_archived IS NULL OR is_archived = 0)
+        ORDER BY updated_at DESC
+        LIMIT 1
+    ");
+    $excuse_stmt->execute([$cadet_id, $event_id]);
+    $approved_excuse = $excuse_stmt->fetch(PDO::FETCH_ASSOC);
+
+    if ($approved_excuse) {
+        $pdo->rollBack();
+        echo json_encode([
+            'success' => false,
+            'message' => 'You have already marked as excused for this event',
+            'status'  => 'excused',
+            'event'   => [
+                'id' => $event['id'],
+                'event_name' => $event['event_name'],
+                'event_date' => $event['event_date'],
+                'start_time' => $event['start_time'],
+                'end_time' => $event['end_time'],
+            ],
+            'cadet'   => [
+                'id' => $cadet['id'],
+                'name' => $cadet['first_name'] . ' ' . $cadet['last_name']
+            ]
+        ]);
         exit();
     }
     
@@ -156,10 +227,8 @@ try {
             exit();
         }
         
-        // Determine if late
-        $event_start = strtotime($event['event_date'] . ' ' . $event['start_time']);
-        $current_timestamp = time();
-        $is_late = ($current_timestamp > $event_start) ? 1 : 0;
+        // Determine if late using the event's configured late threshold.
+        $is_late = isCheckInLateForEvent($now, $event, $late_threshold) ? 1 : 0;
         $check_in_status = $is_late ? 'late' : 'present';
         
         if (!$attendance) {
@@ -191,6 +260,7 @@ try {
         $response_message = $is_late ? 'Late check-in recorded successfully' : 'Check-in recorded successfully';
         $response_data['check_in_status'] = $check_in_status;
         $response_data['is_late'] = $is_late == 1;
+        $response_data['late_threshold'] = $late_threshold;
         
     } else {
         // Handle check-out
@@ -215,15 +285,11 @@ try {
         
         // Calculate duration
         $check_in_timestamp = strtotime($attendance['check_in_time']);
-        $check_out_timestamp = time();
+        $check_out_timestamp = $now_timestamp;
         $duration = round(($check_out_timestamp - $check_in_timestamp) / 60);
         
         // Determine if early checkout
-        $event_end = strtotime($event['event_date'] . ' ' . $event['end_time']);
-        if ($event['end_time'] < $event['start_time']) {
-            $event_end = strtotime('+1 day', $event_end);
-        }
-        $is_early = ($check_out_timestamp < $event_end) ? 1 : 0;
+        $is_early = ($check_out_timestamp < $event_window['end']) ? 1 : 0;
         
         // Update attendance record
         $update_stmt = $pdo->prepare("

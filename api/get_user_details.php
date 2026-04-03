@@ -2,104 +2,169 @@
 // api/get_user_details.php
 header('Content-Type: application/json');
 header('Access-Control-Allow-Origin: *');
-header('Access-Control-Allow-Methods: GET, OPTIONS');
+header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
 header('Access-Control-Allow-Headers: Content-Type, Authorization');
 
-require_once '../config/database.php';
+require_once '../config/database1.php';
 
-// Handle preflight OPTIONS request
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
     http_response_code(200);
     exit();
 }
 
-// Only accept GET requests
-if ($_SERVER['REQUEST_METHOD'] !== 'GET') {
+if (!in_array($_SERVER['REQUEST_METHOD'], ['GET', 'POST'], true)) {
     http_response_code(405);
     echo json_encode(['success' => false, 'message' => 'Method not allowed']);
     exit();
 }
 
-$user_id = isset($_GET['user_id']) ? intval($_GET['user_id']) : 0;
-$user_type = isset($_GET['user_type']) ? $_GET['user_type'] : 'cadet';
+function buildLegacyCadetAddress(?string $present_address, ?string $permanent_address): string {
+    $present = trim((string)$present_address);
+    $permanent = trim((string)$permanent_address);
 
-if (!$user_id) {
-    echo json_encode(['success' => false, 'message' => 'User ID required']);
-    exit();
+    if ($present !== '' && $permanent !== '') {
+        return $present === $permanent
+            ? $present
+            : "Present Address: {$present}\nPermanent Address: {$permanent}";
+    }
+
+    return $present !== '' ? $present : $permanent;
+}
+
+function buildFullName($firstName, $middleName, $lastName) {
+    $parts = [];
+
+    foreach ([$firstName, $middleName, $lastName] as $part) {
+        $trimmed = trim((string)$part);
+        if ($trimmed !== '') {
+            $parts[] = $trimmed;
+        }
+    }
+
+    return implode(' ', $parts);
+}
+
+function formatReadableDate($value) {
+    if (empty($value)) {
+        return '';
+    }
+
+    try {
+        $date = new DateTime((string)$value);
+        return $date->format('F j, Y');
+    } catch (Exception $e) {
+        return (string)$value;
+    }
 }
 
 try {
+    $pdo = getDBConnection();
+
+    if (!$pdo) {
+        throw new Exception('Database connection failed');
+    }
+
+    $requestData = $_GET;
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        $decoded = json_decode(file_get_contents('php://input'), true);
+        if (is_array($decoded)) {
+            $requestData = $decoded;
+        } elseif (!empty($_POST)) {
+            $requestData = $_POST;
+        }
+    }
+
+    $user_id = isset($requestData['user_id']) ? (int)$requestData['user_id'] : 0;
+    $user_type = trim((string)($requestData['user_type'] ?? 'cadet'));
+
+    if ($user_id <= 0) {
+        echo json_encode(['success' => false, 'message' => 'User ID required']);
+        exit();
+    }
+
     if ($user_type === 'cadet') {
-        // Get cadet details
         $stmt = $pdo->prepare("
-            SELECT 
+            SELECT
                 id,
-                username,
                 email,
                 first_name,
                 last_name,
                 middle_name,
+                gender,
                 course,
-                full_address,
                 platoon,
                 company,
                 dob,
+                place_of_birth,
+                cp_number,
+                present_address,
+                permanent_address,
                 mothers_name,
                 fathers_name,
+                emergency_name,
+                emergency_address,
+                emergency_cp,
                 profile_image,
                 status,
                 created_at,
                 updated_at
-            FROM cadet_accounts 
-            WHERE id = ? AND is_archived = FALSE
+            FROM cadet_accounts
+            WHERE id = ? AND is_archived = 0
         ");
         $stmt->execute([$user_id]);
         $user = $stmt->fetch(PDO::FETCH_ASSOC);
-        
+
         if (!$user) {
             echo json_encode(['success' => false, 'message' => 'User not found']);
             exit();
         }
-        
-        // Format date of birth
-        $dob = new DateTime($user['dob']);
-        
-        // Format full name
-        $full_name = trim($user['first_name'] . ' ' . $user['middle_name'] . ' ' . $user['last_name']);
-        $full_name = preg_replace('/\s+/', ' ', $full_name);
-        
-        $response = [
+
+        echo json_encode([
             'success' => true,
             'user' => [
-                'id' => intval($user['id']),
-                'username' => $user['username'],
+                'id' => (int)$user['id'],
+                'username' => $user['email'],
                 'email' => $user['email'],
                 'first_name' => $user['first_name'],
                 'last_name' => $user['last_name'],
                 'middle_name' => $user['middle_name'],
-                'full_name' => $full_name,
+                'full_name' => buildFullName(
+                    $user['first_name'],
+                    $user['middle_name'] ?? '',
+                    $user['last_name']
+                ),
+                'gender' => $user['gender'],
                 'course' => $user['course'],
-                'full_address' => $user['full_address'],
+                'full_address' => buildLegacyCadetAddress(
+                    $user['present_address'] ?? '',
+                    $user['permanent_address'] ?? ''
+                ),
+                'present_address' => $user['present_address'],
+                'permanent_address' => $user['permanent_address'],
                 'platoon' => $user['platoon'],
                 'company' => $user['company'],
-                'dob' => $dob->format('F j, Y'),
+                'dob' => formatReadableDate($user['dob']),
                 'dob_raw' => $user['dob'],
+                'place_of_birth' => $user['place_of_birth'],
+                'cp_number' => $user['cp_number'],
                 'mothers_name' => $user['mothers_name'],
                 'fathers_name' => $user['fathers_name'],
+                'emergency_name' => $user['emergency_name'],
+                'emergency_address' => $user['emergency_address'],
+                'emergency_cp' => $user['emergency_cp'],
                 'profile_image' => $user['profile_image'],
                 'status' => $user['status'],
                 'user_type' => 'cadet',
-                'rank' => 'Cadet', // Default rank for cadets
                 'created_at' => $user['created_at'],
-            ]
-        ];
-        
-        echo json_encode($response);
-        
-    } elseif ($user_type === 'mp') {
-        // Get MP details (if you have MP table)
+                'updated_at' => $user['updated_at'],
+            ],
+        ]);
+        exit();
+    }
+
+    if ($user_type === 'mp') {
         $stmt = $pdo->prepare("
-            SELECT 
+            SELECT
                 id,
                 username,
                 email,
@@ -108,21 +173,21 @@ try {
                 role,
                 status,
                 created_at
-            FROM mp_accounts 
+            FROM mp_accounts
             WHERE id = ?
         ");
         $stmt->execute([$user_id]);
         $user = $stmt->fetch(PDO::FETCH_ASSOC);
-        
+
         if (!$user) {
             echo json_encode(['success' => false, 'message' => 'User not found']);
             exit();
         }
-        
-        $response = [
+
+        echo json_encode([
             'success' => true,
             'user' => [
-                'id' => intval($user['id']),
+                'id' => (int)$user['id'],
                 'username' => $user['username'],
                 'email' => $user['email'],
                 'full_name' => $user['full_name'],
@@ -132,19 +197,17 @@ try {
                 'user_type' => 'mp',
                 'rank' => $user['role'] ?? 'MP',
                 'created_at' => $user['created_at'],
-            ]
-        ];
-        
-        echo json_encode($response);
-    } else {
-        echo json_encode(['success' => false, 'message' => 'Invalid user type']);
+            ],
+        ]);
+        exit();
     }
-    
+
+    echo json_encode(['success' => false, 'message' => 'Invalid user type']);
 } catch (Exception $e) {
-    error_log("Get User Details Error: " . $e->getMessage());
+    error_log('Get User Details Error: ' . $e->getMessage());
     echo json_encode([
         'success' => false,
-        'message' => 'Failed to fetch user details: ' . $e->getMessage()
+        'message' => 'Failed to fetch user details: ' . $e->getMessage(),
     ]);
 }
 ?>

@@ -65,9 +65,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($admin) {
             // Check account status
             if ($admin['account_status'] === 'pending') {
-                $_SESSION['login_error'] = 'Your account is pending approval by an administrator. Please wait for approval.';
                 $_SESSION['form_data'] = ['username' => $username];
                 $_SESSION['account_status'] = 'pending';
+                unset($_SESSION['login_error'], $_SESSION['status_reason']);
                 
                 // Log failed attempt
                 logLoginAttempt($username, false, 'Account pending approval');
@@ -85,7 +85,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $_SESSION['status_reason'] = $admin['status_reason'];
                 }
                 
-                // Log failed attempt
                 logLoginAttempt($username, false, 'Account denied');
                 
                 header('Location: login.php');
@@ -130,6 +129,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $_SESSION['admin_role'] = 'admin'; // Only admin role now
                 $_SESSION['admin_profile'] = isset($admin['profile_image']) ? $admin['profile_image'] : '';
                 $_SESSION['login_time'] = time();
+                $_SESSION['last_activity'] = time();
                 $_SESSION['account_status'] = $admin['account_status'];
                 
                 // Set remember me cookie if checked
@@ -152,8 +152,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     exit();
                 }
                 
-                // Redirect to dashboard
-                header('Location: admin/dashboard.php');
+                // Redirect to the admin's preferred landing page.
+                header('Location: ' . getAdminLandingPath($pdo, (int) $admin['id']));
                 exit();
             } else {
                 // Wrong password

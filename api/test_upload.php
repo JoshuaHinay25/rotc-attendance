@@ -24,7 +24,7 @@ try {
     
     // Get users with profile images
     $stmt = $pdo->query("
-        SELECT id, username, first_name, last_name, profile_image 
+        SELECT id, email, first_name, last_name, profile_image 
         FROM cadet_accounts 
         WHERE profile_image IS NOT NULL AND profile_image != ''
         ORDER BY id DESC

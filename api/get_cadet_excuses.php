@@ -26,17 +26,20 @@ try {
                 ca.first_name, 
                 ca.last_name, 
                 ca.middle_name,
-                ca.username,
+                ca.email as username,
+                ca.email,
                 ca.platoon, 
                 ca.company, 
                 ca.course,
                 CONCAT(ca.first_name, ' ', ca.last_name) as full_name,
                 e.id as event_id,
                 e.event_name,
-                e.event_date
+                e.event_date,
+                COALESCE(a.full_name, '') as reviewed_by
             FROM cadet_excuses ce
-            JOIN cadet_accounts ca ON ce.cadet_id = ca.id
+            JOIN cadet_accounts ca ON ce.cadet_id = ca.id AND ca.is_archived = 0
             LEFT JOIN events e ON ce.event_id = e.id
+            LEFT JOIN admins a ON ce.reviewed_by = a.id
             WHERE ce.cadet_id = ? AND (ce.is_archived IS NULL OR ce.is_archived = 0)";
     
     $params = [$cadet_id];

@@ -12,7 +12,7 @@ if (session_status() === PHP_SESSION_NONE) {
 
 // Check if user is already logged in
 if (isset($_SESSION['admin_id']) && !empty($_SESSION['admin_id'])) {
-    header('Location: admin/dashboard.php');
+    header('Location: ' . getAdminLandingPath($pdo, (int) $_SESSION['admin_id']));
     exit();
 }
 

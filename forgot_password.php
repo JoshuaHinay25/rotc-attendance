@@ -13,7 +13,7 @@ if (session_status() === PHP_SESSION_NONE) {
 
 // Check if user is already logged in
 if (isset($_SESSION['admin_id']) && !empty($_SESSION['admin_id'])) {
-    header('Location: admin/dashboard.php');
+    header('Location: ' . getAdminLandingPath($pdo, (int) $_SESSION['admin_id']));
     exit();
 }
 
@@ -81,27 +81,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['email'])) {
                 $insertStmt = $pdo->prepare("INSERT INTO password_resets (user_id, user_type, token, expires_at) VALUES (?, 'admin', ?, ?)");
                 
                 if ($insertStmt && $insertStmt->execute([$admin['id'], $token, $expires])) {
-                // Generate reset link - UPDATED to use reset_password_admin.php
-                $resetLink = (isset($_SERVER['HTTPS']) ? 'https://' : 'http://') . $_SERVER['HTTP_HOST'] . '/rotc/reset_password_admin.php?token=' . $token . '&type=admin';
-                
-                // Send email using PHPMailer
-                $mailResult = sendPasswordResetEmail($admin['email'], $admin['username'], $resetLink);
-                
-                if ($mailResult['success']) {
-                    $success = "Password reset instructions have been sent to your email. Please check your inbox (and spam folder).";
-                } else {
-                    // Log the error but don't show to user for security
-                    error_log("Failed to send password reset email to {$admin['email']}: " . $mailResult['message']);
+                    // Generate reset link
+                    $resetLink = (isset($_SERVER['HTTPS']) ? 'https://' : 'http://') . $_SERVER['HTTP_HOST'] . '/rotc/reset_password_admin.php?token=' . $token . '&type=admin';
                     
-                    // For production, show a generic message
-                    $success = "If your email is registered and approved, you will receive reset instructions shortly.";
-                }
-            } else {
+                    // Send email using PHPMailer
+                    $mailResult = sendPasswordResetEmail($admin['email'], $admin['username'], $resetLink);
+                    
+                    if ($mailResult['success']) {
+                        $success = "Password reset instructions have been sent to your email. Please check your inbox (and spam folder).";
+                    } else {
+                        // Log the error
+                        error_log("Failed to send password reset email to {$admin['email']}: " . $mailResult['message']);
+                        
+                        // Still show success to avoid email enumeration, but log the error
+                        $success = "Password reset instructions have been sent to your email. Please check your inbox (and spam folder).";
+                        
+                        // If you want to show error for debugging (remove in production)
+                        // $error = "Failed to send email: " . $mailResult['message'];
+                    }
+                } else {
                     $error = "An error occurred while creating reset token. Please try again.";
                 }
             } else {
-                // Don't reveal if email exists or not for security
-                $success = "If your email is registered and approved, you will receive reset instructions.";
+                // Email not found in database - Show error message
+                $error = "Email address not found in our system. Please check your email or contact administrator.";
             }
         } catch (PDOException $e) {
             error_log("Database error in forgot_password: " . $e->getMessage());
@@ -232,7 +235,7 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-indigo-9
                     </div>
                 <?php endif; ?>
 
-                <form method="POST" action="" class="space-y-6" id="forgotForm">
+                <form method="POST" action="" class="space-y-6" id="forgotForm" novalidate>
                     <div>
                         <label for="email" class="block text-sm font-medium text-gray-300 mb-2">
                             <i class="fas fa-envelope mr-2"></i>Email Address
@@ -243,13 +246,20 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-indigo-9
                             </div>
                             <input id="email" name="email" type="email" required 
                                    value="<?php echo htmlspecialchars($email); ?>"
-                                   class="pl-10 pr-3 py-3 w-full bg-gray-900/70 border border-gray-600/50 rounded-lg text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all duration-300"
+                                   class="pl-10 pr-3 py-3 w-full bg-gray-900/70 border <?php echo $error ? 'border-red-500/50 focus:ring-red-500' : 'border-gray-600/50 focus:ring-blue-500'; ?> rounded-lg text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:border-transparent transition-all duration-300"
                                    placeholder="Enter your registered admin email">
                         </div>
-                        <p class="mt-2 text-xs text-gray-400">
-                            <i class="fas fa-info-circle mr-1"></i>
-                            We'll send password reset instructions to this email
-                        </p>
+                        <?php if ($error && strpos($error, 'Email address not found') !== false): ?>
+                            <p class="mt-2 text-xs text-red-400">
+                                <i class="fas fa-exclamation-triangle mr-1"></i>
+                                This email is not registered in our system.
+                            </p>
+                        <?php else: ?>
+                            <p class="mt-2 text-xs text-gray-400">
+                                <i class="fas fa-info-circle mr-1"></i>
+                                We'll send password reset instructions to this email
+                            </p>
+                        <?php endif; ?>
                     </div>
 
                     <div>
@@ -276,6 +286,16 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-indigo-9
                         <i class="fas fa-arrow-left mr-2"></i>Back to Login
                     </a>
                 </div>
+                
+                <!-- Additional Help -->
+                <div class="mt-6 pt-6 border-t border-gray-700/50">
+                    <p class="text-xs text-gray-400 text-center">
+                        <i class="fas fa-shield-alt mr-1"></i>
+                        Only registered admin accounts can reset passwords.
+                        <br>
+                        Contact system administrator if you need assistance.
+                    </p>
+                </div>
             </div>
         </div>
     </div>
@@ -288,6 +308,7 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-indigo-9
             const defaultIcon = document.getElementById('defaultIcon');
             const loadingSpinner = document.getElementById('loadingSpinner');
             
+            // Client-side validation
             if (!email) {
                 e.preventDefault();
                 showError('Please enter your email address');
@@ -303,19 +324,25 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-indigo-9
             
             // Show loading state
             submitBtn.disabled = true;
-            buttonText.textContent = 'Sending...';
+            buttonText.textContent = 'Checking email...';
             defaultIcon.classList.add('hidden');
             loadingSpinner.classList.remove('hidden');
         });
         
         function showError(message) {
+            // Check if error message already exists
+            let existingError = document.querySelector('.bg-red-500/20');
+            if (existingError) {
+                existingError.remove();
+            }
+            
             const errorDiv = document.createElement('div');
             errorDiv.className = 'mb-6 p-4 bg-red-500/20 border border-red-500/30 text-red-400 rounded-lg animate-bounce-in';
             errorDiv.innerHTML = `
                 <div class="flex items-center">
                     <i class="fas fa-exclamation-circle text-xl mr-3"></i>
                     <div>
-                        <p class="font-semibold">Error</p>
+                        <p class="font-semibold">Validation Error</p>
                         <p class="text-sm mt-1">${message}</p>
                     </div>
                 </div>
@@ -324,11 +351,31 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-indigo-9
             const form = document.getElementById('forgotForm');
             form.parentNode.insertBefore(errorDiv, form);
             
+            // Re-enable submit button
+            const submitBtn = document.getElementById('submitBtn');
+            submitBtn.disabled = false;
+            document.getElementById('buttonText').textContent = 'Send Reset Instructions';
+            document.getElementById('defaultIcon').classList.remove('hidden');
+            document.getElementById('loadingSpinner').classList.add('hidden');
+            
+            // Auto remove after 5 seconds
             setTimeout(() => {
-                errorDiv.style.animation = 'fadeOut 0.3s ease forwards';
-                setTimeout(() => errorDiv.remove(), 300);
-            }, 3000);
+                if (errorDiv.parentNode) {
+                    errorDiv.style.animation = 'fadeOut 0.3s ease forwards';
+                    setTimeout(() => errorDiv.remove(), 300);
+                }
+            }, 5000);
         }
+        
+        // Add fadeOut animation
+        const style = document.createElement('style');
+        style.textContent = `
+            @keyframes fadeOut {
+                from { opacity: 1; transform: translateY(0); }
+                to { opacity: 0; transform: translateY(-10px); }
+            }
+        `;
+        document.head.appendChild(style);
         
         // Check if background image loaded
         document.addEventListener('DOMContentLoaded', function() {
@@ -341,6 +388,15 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-indigo-9
                 };
                 bgImage.src = '<?php echo $background_image; ?>';
             }
+            
+            // Auto-hide error/success messages after 7 seconds
+            setTimeout(() => {
+                const messages = document.querySelectorAll('.bg-red-500/20, .bg-green-500/20');
+                messages.forEach(msg => {
+                    msg.style.animation = 'fadeOut 0.3s ease forwards';
+                    setTimeout(() => msg.remove(), 300);
+                });
+            }, 7000);
         });
     </script>
 </body>

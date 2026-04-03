@@ -5,10 +5,20 @@ redirect_if_logged_in();
 $error = '';
 $success = '';
 
-// Check for success message from query parameter (e.g., from login redirect)
+// Check for success message from query parameter
 if (isset($_GET['success'])) {
     $success = htmlspecialchars($_GET['success']);
 }
+
+// Check for session errors from process_signup.php
+if (isset($_SESSION['signup_errors']) && !empty($_SESSION['signup_errors'])) {
+    $error = implode('<br>', $_SESSION['signup_errors']);
+    unset($_SESSION['signup_errors']);
+}
+
+// Retrieve form data from session if available
+$form_data = isset($_SESSION['form_data']) ? $_SESSION['form_data'] : [];
+unset($_SESSION['form_data']);
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $username = sanitize_input($_POST['username']);
@@ -22,6 +32,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $error = "All fields are required";
     } elseif (!validate_email($email)) {
         $error = "Please enter a valid email address";
+    } elseif (!validate_email_domain($email)) {
+        $error = "The email domain does not appear to be valid. Please use a valid email address.";
     } elseif ($password !== $confirm_password) {
         $error = "Passwords do not match";
     } elseif (!preg_match('/^[a-zA-Z\s]+$/', $full_name)) {
@@ -43,7 +55,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if ($stmt->execute([$username, $email, $hashed_password, $full_name])) {
                     // Set success message for redirection
                     $success = "Registration successful! You can now login.";
-                    // Store in session for persistence across redirect
                     $_SESSION['registration_success'] = $success;
                     header('Location: login.php?success=' . urlencode($success));
                     exit();
@@ -55,9 +66,28 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 }
 
-// Path to your background image - change this to your actual image path
-$background_image = 'assets/images/IMG_0072.JPG'; // Change this to your image path
+// Path to your background image
+$background_image = 'assets/images/IMG_0072.JPG';
 $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-900';
+
+/**
+ * Validate email domain
+ */
+function validate_email_domain($email) {
+    $domain = substr(strrchr($email, "@"), 1);
+    
+    // Check if domain has MX records
+    if (checkdnsrr($domain, 'MX')) {
+        return true;
+    }
+    
+    // Fallback to check A records
+    if (checkdnsrr($domain, 'A')) {
+        return true;
+    }
+    
+    return false;
+}
 ?>
 <!DOCTYPE html>
 <html lang="en" class="scroll-smooth">
@@ -70,7 +100,7 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-9
     <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="assets/css/custom.css">
     <style>
-        /* Background image styling */
+        /* Your existing styles remain the same */
         .background-container {
             position: fixed;
             top: 0;
@@ -85,7 +115,6 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-9
             background-attachment: fixed;
         }
         
-        /* Dark overlay for better text readability */
         .background-overlay {
             position: absolute;
             top: 0;
@@ -100,7 +129,6 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-9
             );
         }
         
-        /* Animated elements over background */
         .animated-bg-element {
             position: absolute;
             mix-blend-mode: soft-light;
@@ -142,7 +170,6 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-9
             20%, 40%, 60%, 80% { transform: translateX(5px); }
         }
         
-        /* Animation for background elements */
         @keyframes float {
             0%, 100% { transform: translateY(0px); }
             50% { transform: translateY(-20px); }
@@ -170,7 +197,6 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-9
             animation: spin-slow 20s linear infinite;
         }
         
-        /* Auto-dismiss animation for messages */
         .auto-dismiss {
             animation: fadeOutHide 0.5s ease 5s forwards;
             animation-fill-mode: forwards;
@@ -182,7 +208,6 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-9
             100% { opacity: 0; visibility: hidden; height: 0; margin: 0; padding: 0; border: 0; }
         }
         
-        /* Toast notification styles */
         .toast-notification {
             position: fixed;
             top: 20px;
@@ -206,7 +231,6 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-9
             transition: transform 0.4s cubic-bezier(0.68, -0.55, 0.27, 1.55);
         }
         
-        /* Success toast style */
         .toast-message.success {
             background: rgba(16, 185, 129, 0.95);
             border: 1px solid rgba(16, 185, 129, 0.3);
@@ -252,23 +276,41 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-9
             color: white;
         }
         
-        /* Success message style */
         .success-message {
             background: rgba(16, 185, 129, 0.2);
             border: 1px solid rgba(16, 185, 129, 0.3);
             color: #10b981;
         }
         
-        /* Fallback background class */
         .fallback-bg {
             background: <?php echo $fallback_background; ?>;
         }
         
-        /* Form container styling */
         .form-container {
             background: rgba(31, 41, 55, 0.7);
             backdrop-filter: blur(10px);
             border: 1px solid rgba(75, 85, 99, 0.3);
+        }
+        
+        /* New styles for email validation */
+        .email-suggestion {
+            font-size: 12px;
+            color: #fbbf24;
+            margin-top: 4px;
+        }
+        
+        .email-suggestion i {
+            margin-right: 4px;
+        }
+        
+        .email-suggestion a {
+            color: #60a5fa;
+            text-decoration: underline;
+            cursor: pointer;
+        }
+        
+        .email-suggestion a:hover {
+            color: #93c5fd;
         }
     </style>
 </head>
@@ -310,26 +352,15 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-9
                 <p class="mt-2 text-lg text-gray-300">
                     Create your administrator account
                 </p>
-                <div class="mt-4 flex justify-center space-x-4">
-                    <div class="flex items-center text-sm text-gray-400">
-                        <div class="w-2 h-2 bg-green-500 rounded-full mr-2 animate-pulse"></div>
-                        <span>Military-grade security</span>
-                    </div>
-                    <div class="flex items-center text-sm text-gray-400">
-                        <div class="w-2 h-2 bg-blue-500 rounded-full mr-2 animate-pulse" style="animation-delay: 0.2s"></div>
-                        <span>Encrypted data</span>
-                    </div>
-                </div>
             </div>
 
             <!-- Registration Form -->
             <div class="form-container backdrop-blur-md p-8 rounded-2xl shadow-2xl">
                 <?php if ($error): ?>
-                    <!-- Error Message with 5-second auto-dismiss -->
+                    <!-- Error Message -->
                     <div id="error-message" class="bg-red-500/20 border border-red-500/30 text-red-400 px-4 py-3 rounded-lg animate-shake mb-6 auto-dismiss relative" role="alert">
                         <i class="fas fa-exclamation-triangle mr-2"></i> 
-                        <span class="error-text"><?php echo htmlspecialchars($error); ?></span>
-                        <!-- Optional: Manual dismiss button -->
+                        <span class="error-text"><?php echo $error; ?></span>
                         <button type="button" onclick="dismissErrorMessage()" class="absolute top-3 right-3 text-red-300 hover:text-white focus:outline-none">
                             <i class="fas fa-times"></i>
                         </button>
@@ -337,18 +368,17 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-9
                 <?php endif; ?>
 
                 <?php if ($success): ?>
-                    <!-- Success Message with 5-second auto-dismiss -->
+                    <!-- Success Message -->
                     <div id="success-message" class="success-message border border-green-500/30 text-green-400 px-4 py-3 rounded-lg mb-6 auto-dismiss relative" role="alert">
                         <i class="fas fa-check-circle mr-2"></i> 
                         <span class="success-text"><?php echo htmlspecialchars($success); ?></span>
-                        <!-- Optional: Manual dismiss button -->
                         <button type="button" onclick="dismissSuccessMessage()" class="absolute top-3 right-3 text-green-300 hover:text-white focus:outline-none">
                             <i class="fas fa-times"></i>
                         </button>
                     </div>
                 <?php endif; ?>
 
-                <form action="signup.php" method="POST" id="signupForm" class="space-y-6">
+                <form action="process_signup.php" method="POST" id="signupForm" class="space-y-6">
                     <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
                         <!-- Full Name -->
                         <div class="group">
@@ -362,6 +392,7 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-9
                                 <input id="full_name" name="full_name" type="text" required 
                                        class="pl-10 pr-3 py-3 w-full bg-gray-900/70 border border-gray-600/50 rounded-lg text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all duration-300"
                                        placeholder="Enter your full name (letters only)"
+                                       value="<?php echo isset($form_data['full_name']) ? htmlspecialchars($form_data['full_name']) : ''; ?>"
                                        oninput="validateFullName(this)"
                                        onkeypress="return validateFullNameKeypress(event)">
                             </div>
@@ -380,13 +411,14 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-9
                                 <input id="username" name="username" type="text" required 
                                        class="pl-10 pr-3 py-3 w-full bg-gray-900/70 border border-gray-600/50 rounded-lg text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all duration-300"
                                        placeholder="Choose a username"
+                                       value="<?php echo isset($form_data['username']) ? htmlspecialchars($form_data['username']) : ''; ?>"
                                        oninput="validateInput(this, 'username')">
                             </div>
                             <div class="text-xs text-gray-400 mt-1 validation-message"></div>
                         </div>
 
-                        <!-- Email -->
-                        <div class="group">
+                        <!-- Email with enhanced validation -->
+                        <div class="group md:col-span-2">
                             <label for="email" class="block text-sm font-medium text-gray-300 mb-2">
                                 <i class="fas fa-envelope mr-2"></i>Email Address
                             </label>
@@ -395,11 +427,27 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-9
                                     <i class="fas fa-envelope text-gray-400 group-focus-within:text-blue-400 transition-colors"></i>
                                 </div>
                                 <input id="email" name="email" type="email" required 
-                                       class="pl-10 pr-3 py-3 w-full bg-gray-900/70 border border-gray-600/50 rounded-lg text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all duration-300"
-                                       placeholder="Enter your email"
-                                       oninput="validateInput(this, 'email')">
+                                       class="pl-10 pr-10 py-3 w-full bg-gray-900/70 border border-gray-600/50 rounded-lg text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all duration-300"
+                                       placeholder="Enter your email address"
+                                       value="<?php echo isset($form_data['email']) ? htmlspecialchars($form_data['email']) : ''; ?>"
+                                       oninput="validateEmail(this)"
+                                       onblur="checkEmailDomain(this)">
+                                <div class="absolute inset-y-0 right-0 pr-3 flex items-center">
+                                    <i class="fas fa-check-circle text-green-500 hidden" id="emailValidIcon"></i>
+                                    <i class="fas fa-times-circle text-red-500 hidden" id="emailInvalidIcon"></i>
+                                </div>
                             </div>
-                            <div class="text-xs text-gray-400 mt-1 validation-message"></div>
+                            <div class="text-xs text-gray-400 mt-1 validation-message" id="email_message"></div>
+                            <div class="email-suggestion hidden" id="email_suggestion"></div>
+                            
+                            <!-- Common email domains quick select -->
+                            <div class="flex flex-wrap gap-2 mt-2">
+                                <span class="text-xs text-gray-400">Quick select:</span>
+                                <button type="button" onclick="setEmailDomain('gmail.com')" class="text-xs px-2 py-1 bg-gray-700/50 hover:bg-gray-600/50 text-gray-300 rounded transition-colors">@gmail.com</button>
+                                <button type="button" onclick="setEmailDomain('yahoo.com')" class="text-xs px-2 py-1 bg-gray-700/50 hover:bg-gray-600/50 text-gray-300 rounded transition-colors">@yahoo.com</button>
+                                <button type="button" onclick="setEmailDomain('outlook.com')" class="text-xs px-2 py-1 bg-gray-700/50 hover:bg-gray-600/50 text-gray-300 rounded transition-colors">@outlook.com</button>
+                                <button type="button" onclick="setEmailDomain('bisu.edu.ph')" class="text-xs px-2 py-1 bg-gray-700/50 hover:bg-gray-600/50 text-gray-300 rounded transition-colors">@bisu.edu.ph</button>
+                            </div>
                         </div>
 
                         <!-- Password -->
@@ -426,41 +474,29 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-9
                                 </div>
                             </div>
                         </div>
-                    </div>
 
-                    <!-- Confirm Password - Full Width -->
-                    <div class="group">
-                        <label for="confirm_password" class="block text-sm font-medium text-gray-300 mb-2">
-                            <i class="fas fa-key mr-2"></i>Confirm Password
-                        </label>
-                        <div class="relative">
-                            <div class="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                                <i class="fas fa-lock text-gray-400 group-focus-within:text-blue-400 transition-colors"></i>
+                        <!-- Confirm Password -->
+                        <div class="group">
+                            <label for="confirm_password" class="block text-sm font-medium text-gray-300 mb-2">
+                                <i class="fas fa-key mr-2"></i>Confirm Password
+                            </label>
+                            <div class="relative">
+                                <div class="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
+                                    <i class="fas fa-lock text-gray-400 group-focus-within:text-blue-400 transition-colors"></i>
+                                </div>
+                                <input id="confirm_password" name="confirm_password" type="password" required 
+                                       class="pl-10 pr-10 py-3 w-full bg-gray-900/70 border border-gray-600/50 rounded-lg text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all duration-300"
+                                       placeholder="Confirm your password"
+                                       oninput="validateConfirmPassword()">
+                                <button type="button" onclick="togglePassword('confirm_password')" class="absolute inset-y-0 right-0 pr-3 flex items-center">
+                                    <i class="fas fa-eye text-gray-400 hover:text-blue-400 transition-colors" id="toggleConfirmIcon"></i>
+                                </button>
                             </div>
-                            <input id="confirm_password" name="confirm_password" type="password" required 
-                                   class="pl-10 pr-10 py-3 w-full bg-gray-900/70 border border-gray-600/50 rounded-lg text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all duration-300"
-                                   placeholder="Confirm your password"
-                                   oninput="validateConfirmPassword()">
-                            <button type="button" onclick="togglePassword('confirm_password')" class="absolute inset-y-0 right-0 pr-3 flex items-center">
-                                <i class="fas fa-eye text-gray-400 hover:text-blue-400 transition-colors" id="toggleConfirmIcon"></i>
-                            </button>
+                            <div class="text-xs text-gray-400 mt-2" id="confirmMessage"></div>
                         </div>
-                        <div class="text-xs text-gray-400 mt-2" id="confirmMessage"></div>
                     </div>
 
-                    <!-- Terms -->
-                    <div class="flex items-center">
-                        <input id="terms" name="terms" type="checkbox" required 
-                               class="h-4 w-4 text-blue-600 focus:ring-blue-500 border-gray-600/50 rounded bg-gray-900/70">
-                        <label for="terms" class="ml-2 block text-sm text-gray-300">
-                            I agree to the 
-                            <a href="#" class="text-blue-400 hover:text-blue-300 transition-colors">Terms of Service</a>
-                             and 
-                            <a href="#" class="text-blue-400 hover:text-blue-300 transition-colors">Privacy Policy</a>
-                        </label>
-                    </div>
-
-                    <!-- Submit Button - Changed to Blue Color -->
+                    <!-- Submit Button -->
                     <div class="pt-4">
                         <button type="submit" 
                                 class="group relative w-full flex justify-center py-4 px-4 border border-transparent text-sm font-medium rounded-lg text-white bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 transition-all duration-300 transform hover:scale-105 shadow-xl">
@@ -474,19 +510,12 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-9
 
                     <!-- Login Link -->
                     <div class="text-center pt-6 border-t border-gray-700/50">
-                        <p class="text-sm text-gray-400 mb-4">
+                        <p class="text-lg text-gray-400">
                             Already have an account? 
                             <a href="login.php" class="font-medium text-yellow-400 hover:text-yellow-300 transition-colors animate-pulse">
                                 Sign in here
                             </a>
                         </p>
-                        
-                        <!-- Back to Home Button (Added below login link) -->
-                        <a href="index.php" 
-                           class="group inline-flex items-center justify-center w-full py-2.5 px-4 border border-gray-700/50 text-sm font-medium rounded-lg text-gray-300 bg-gray-900/70 hover:bg-gray-800 hover:text-white transition-all duration-300 transform hover:scale-[1.02] hover:-translate-y-0.5">
-                            <i class="fas fa-home mr-2 group-hover:rotate-12 transition-transform duration-300"></i>
-                            Back to Homepage
-                        </a>
                     </div>
                 </form>
             </div>
@@ -510,7 +539,6 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-9
                 bgImage.src = '<?php echo $background_image; ?>';
             }
             
-            // Rest of your existing DOMContentLoaded code...
             checkDismissedMessages();
             
             const errorMsg = document.getElementById('error-message');
@@ -535,7 +563,7 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-9
                 }, 5000);
             }
             
-            // Clear localStorage for old dismissed messages (optional cleanup)
+            // Clear localStorage for old dismissed messages
             const oneDayAgo = Date.now() - (24 * 60 * 60 * 1000);
             for (let i = 0; i < localStorage.length; i++) {
                 const key = localStorage.key(i);
@@ -548,7 +576,6 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-9
                 }
             }
             
-            // Smooth scroll to top when page loads
             window.scrollTo({ top: 0, behavior: 'smooth' });
         });
 
@@ -643,7 +670,6 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-9
                 return;
             }
             
-            // Check if contains only letters and spaces
             const isValid = /^[a-zA-Z\s]+$/.test(value) && value.length >= 2;
             
             if (isValid) {
@@ -663,16 +689,131 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-9
             }
         }
 
-        // Prevent typing invalid characters in full name field
         function validateFullNameKeypress(event) {
             const char = String.fromCharCode(event.which || event.keyCode);
-            
-            // Allow only letters (a-z, A-Z) and space
             if (!/^[a-zA-Z\s]$/.test(char)) {
                 event.preventDefault();
                 return false;
             }
             return true;
+        }
+
+        // Enhanced email validation
+        function validateEmail(input) {
+            const email = input.value.trim();
+            const messageDiv = document.getElementById('email_message');
+            const validIcon = document.getElementById('emailValidIcon');
+            const invalidIcon = document.getElementById('emailInvalidIcon');
+            const suggestionDiv = document.getElementById('email_suggestion');
+            
+            if (email === '') {
+                input.classList.remove('input-valid', 'input-invalid');
+                messageDiv.innerHTML = '';
+                validIcon.classList.add('hidden');
+                invalidIcon.classList.add('hidden');
+                suggestionDiv.classList.add('hidden');
+                return;
+            }
+            
+            // Basic email format validation
+            const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+            const isValidFormat = emailRegex.test(email);
+            
+            if (!isValidFormat) {
+                input.classList.add('input-invalid');
+                input.classList.remove('input-valid');
+                messageDiv.className = 'text-xs text-red-400 mt-1';
+                messageDiv.innerHTML = '<i class="fas fa-times-circle mr-1"></i> Invalid email format';
+                validIcon.classList.add('hidden');
+                invalidIcon.classList.remove('hidden');
+                suggestionDiv.classList.add('hidden');
+                return;
+            }
+            
+            // Check common typos in email domains
+            const domain = email.split('@')[1];
+            if (domain) {
+                const commonDomains = ['gmail.com', 'yahoo.com', 'hotmail.com', 'outlook.com', 'bisu.edu.ph'];
+                const suggestions = [];
+                
+                commonDomains.forEach(commonDomain => {
+                    // Check for common typos (gmial.com, yaho.com, etc.)
+                    if (commonDomain.startsWith(domain.split('.')[0]) && domain !== commonDomain) {
+                        suggestions.push(commonDomain);
+                    }
+                });
+                
+                if (suggestions.length > 0) {
+                    suggestionDiv.innerHTML = `<i class="fas fa-info-circle"></i> Did you mean: ${suggestions.map(d => `<a href="#" onclick="correctEmailDomain('${d}')">@${d}</a>`).join(', ')}?`;
+                    suggestionDiv.classList.remove('hidden');
+                } else {
+                    suggestionDiv.classList.add('hidden');
+                }
+            }
+            
+            // Additional validation can be done via AJAX
+            checkEmailViaAjax(email);
+            
+            input.classList.add('input-valid');
+            input.classList.remove('input-invalid');
+            messageDiv.className = 'text-xs text-green-400 mt-1';
+            messageDiv.innerHTML = '<i class="fas fa-check-circle mr-1"></i> Valid email format';
+            validIcon.classList.remove('hidden');
+            invalidIcon.classList.add('hidden');
+        }
+        
+        // AJAX call to check email domain
+        function checkEmailViaAjax(email) {
+            const xhr = new XMLHttpRequest();
+            xhr.open('POST', 'check_email.php', true);
+            xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+            xhr.onload = function() {
+                if (this.status === 200) {
+                    const response = JSON.parse(this.responseText);
+                    if (!response.valid) {
+                        const messageDiv = document.getElementById('email_message');
+                        messageDiv.className = 'text-xs text-red-400 mt-1';
+                        messageDiv.innerHTML = '<i class="fas fa-times-circle mr-1"></i> ' + response.message;
+                        document.getElementById('emailValidIcon').classList.add('hidden');
+                        document.getElementById('emailInvalidIcon').classList.remove('hidden');
+                    }
+                }
+            };
+            xhr.send('email=' + encodeURIComponent(email));
+        }
+        
+        // Check email domain on blur
+        function checkEmailDomain(input) {
+            // This can be used for additional validation
+        }
+        
+        // Set email domain from quick select buttons
+        function setEmailDomain(domain) {
+            const emailInput = document.getElementById('email');
+            let currentEmail = emailInput.value;
+            
+            if (currentEmail.includes('@')) {
+                // Replace existing domain
+                const username = currentEmail.split('@')[0];
+                emailInput.value = username + '@' + domain;
+            } else if (currentEmail) {
+                // Add domain to username
+                emailInput.value = currentEmail + '@' + domain;
+            } else {
+                // Empty field, just focus
+                emailInput.focus();
+            }
+            
+            validateEmail(emailInput);
+        }
+        
+        // Correct email domain from suggestion
+        function correctEmailDomain(domain) {
+            const emailInput = document.getElementById('email');
+            const username = emailInput.value.split('@')[0];
+            emailInput.value = username + '@' + domain;
+            validateEmail(emailInput);
+            document.getElementById('email_suggestion').classList.add('hidden');
         }
 
         // Input validation for other fields
@@ -742,12 +883,10 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-9
             
             toastContainer.appendChild(toast);
             
-            // Trigger animation
             setTimeout(() => {
                 toast.classList.add('show');
             }, 10);
             
-            // Auto dismiss after 5 seconds
             setTimeout(() => {
                 dismissToast(toastId);
             }, 5000);
@@ -769,12 +908,12 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-9
             }
         }
         
-        // Function to manually dismiss error message
         function dismissErrorMessage() {
             const errorMsg = document.getElementById('error-message');
             if (errorMsg) {
                 const errorText = errorMsg.querySelector('.error-text').textContent.trim();
                 localStorage.setItem('error-dismissed-' + btoa(errorText), 'true');
+                localStorage.setItem('error-dismissed-' + btoa(errorText) + '-timestamp', Date.now().toString());
                 
                 errorMsg.style.animation = 'none';
                 errorMsg.style.opacity = '0';
@@ -785,12 +924,12 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-9
             }
         }
         
-        // Function to manually dismiss success message
         function dismissSuccessMessage() {
             const successMsg = document.getElementById('success-message');
             if (successMsg) {
                 const successText = successMsg.querySelector('.success-text').textContent.trim();
                 localStorage.setItem('success-dismissed-' + btoa(successText), 'true');
+                localStorage.setItem('success-dismissed-' + btoa(successText) + '-timestamp', Date.now().toString());
                 
                 successMsg.style.animation = 'none';
                 successMsg.style.opacity = '0';
@@ -801,7 +940,6 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-9
             }
         }
 
-        // Check localStorage for previously dismissed messages
         function checkDismissedMessages() {
             const errorMsg = document.getElementById('error-message');
             if (errorMsg) {
@@ -824,13 +962,12 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-9
             }
         }
 
-        // Form submission validation (replaced alerts with toast notifications)
+        // Form submission validation
         document.getElementById('signupForm').addEventListener('submit', function(e) {
             const full_name = document.getElementById('full_name').value;
+            const email = document.getElementById('email').value;
             const password = document.getElementById('password').value;
             const confirm = document.getElementById('confirm_password').value;
-            const terms = document.getElementById('terms').checked;
-            
             // Check full name
             if (!/^[a-zA-Z\s]+$/.test(full_name) || full_name.trim().length < 2) {
                 e.preventDefault();
@@ -842,10 +979,15 @@ $fallback_background = 'bg-gradient-to-br from-gray-900 via-blue-900 to-purple-9
                 return;
             }
             
-            // Check terms
-            if (!terms) {
+            // Check email format
+            const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+            if (!emailRegex.test(email)) {
                 e.preventDefault();
-                showToastMessage('You must agree to the terms and conditions');
+                showToastMessage('Please enter a valid email address');
+                document.getElementById('email').classList.add('animate-shake');
+                setTimeout(() => {
+                    document.getElementById('email').classList.remove('animate-shake');
+                }, 500);
                 return;
             }
             

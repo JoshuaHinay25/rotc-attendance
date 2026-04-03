@@ -301,7 +301,28 @@ if ($action === 'edit' && isset($_GET['id'])) {
             background: #c1c1c1;
             border-radius: 10px;
         }
-        
+
+        .main-content table thead th {
+            font-size: 0.875rem;
+            line-height: 1.35;
+        }
+
+        .main-content table tbody td {
+            font-size: 0.95rem;
+            line-height: 1.45;
+        }
+
+        .main-content table .text-xs,
+        .main-content table [class*="badge"] {
+            font-size: 0.8125rem;
+            line-height: 1.35;
+        }
+
+        .main-content table .text-sm {
+            font-size: 0.9375rem;
+            line-height: 1.4;
+        }
+         
         .status-badge {
             padding: 4px 12px;
             border-radius: 9999px;
@@ -700,7 +721,7 @@ if ($action === 'edit' && isset($_GET['id'])) {
     <!-- Toast Notification Container -->
     <div id="toastContainer"></div>
     
-    <div class="main-content ml-64 min-h-screen">
+    <div class="main-content ml-72 min-h-screen">
         <!-- Header -->
         <header class="glass-card border-b border-gray-200 px-8 py-6 mb-6">
             <div class="flex items-center justify-between">

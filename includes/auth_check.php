@@ -169,22 +169,24 @@ function checkAccountStatus() {
     if ($status === 'pending') {
         session_unset();
         session_destroy();
+        session_start();
         $_SESSION['login_error'] = 'Your account is pending approval. Please wait for administrator approval.';
-        header('Location: login.php');
+        header('Location: ../login.php');
         exit();
     }
     
     if ($status === 'denied') {
+        $reason = getDenialReason();
         session_unset();
         session_destroy();
-        $reason = getDenialReason();
+        session_start();
         $error_msg = 'Your account has been denied.';
         if ($reason) {
             $error_msg .= ' Reason: ' . $reason;
         }
         $error_msg .= ' Please contact support.';
         $_SESSION['login_error'] = $error_msg;
-        header('Location: login.php');
+        header('Location: ../login.php');
         exit();
     }
 }
@@ -216,23 +218,25 @@ function validateSessionTimeout() {
         session_start();
     }
     
-    // Session timeout (30 minutes)
-    $timeout = 1800; // 30 minutes in seconds
-    
-    if (isset($_SESSION['login_time'])) {
-        $session_life = time() - $_SESSION['login_time'];
-        
-        if ($session_life > $timeout) {
-            // Session expired
+    global $pdo;
+
+    $adminId = isset($_SESSION['admin_id']) ? (int) $_SESSION['admin_id'] : 0;
+    $timeout = getAdminSessionTimeoutSeconds($pdo, $adminId, 1800);
+    $lastActivity = isset($_SESSION['last_activity']) ? (int) $_SESSION['last_activity'] : (int) ($_SESSION['login_time'] ?? time());
+
+    if ($adminId > 0) {
+        $sessionLifetime = time() - $lastActivity;
+
+        if ($sessionLifetime > $timeout) {
             session_unset();
             session_destroy();
+            session_start();
             $_SESSION['login_error'] = 'Session expired. Please login again.';
-            header('Location: login.php');
+            header('Location: ../login.php');
             exit();
-        } else {
-            // Update last activity time
-            $_SESSION['last_activity'] = time();
         }
+
+        $_SESSION['last_activity'] = time();
     }
 }
 

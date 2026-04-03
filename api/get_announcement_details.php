@@ -55,7 +55,7 @@ try {
     $expires_at = new DateTime($announcement['expires_at']);
     $is_expired = $now > $expires_at;
     
-    // Log read if user is viewing (only if not expired)
+    // Log read if user is viewing (only if not expired and published)
     if ($user_id > 0 && $user_type && $announcement['status'] === 'published' && !$is_expired) {
         // Check if already logged
         $check_stmt = $pdo->prepare("
@@ -108,8 +108,6 @@ try {
         'location' => $announcement['location'] ?? '',
         'dress_code' => $announcement['dress_code'] ?? '',
         'notes' => $announcement['notes'] ?? '',
-        'target_audience' => $announcement['target_audience'],
-        'priority' => $announcement['priority'],
         'status' => $is_expired ? 'expired' : $announcement['status'],
         'created_by_name' => $announcement['creator_name'] ?? 'Admin',
         'created_at' => $announcement['created_at'],
@@ -132,7 +130,7 @@ try {
     error_log("Get Announcement Details Error: " . $e->getMessage());
     echo json_encode([
         'success' => false,
-        'message' => 'Failed to fetch announcement details: ' . $e->getMessage()
+        'message' => 'Failed to fetch announcement details'
     ]);
 }
 ?>

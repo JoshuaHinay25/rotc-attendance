@@ -7,8 +7,9 @@ define('DB_USER', 'root');
 define('DB_PASSWORD', '');
 
 require_once __DIR__ . '/../includes/event_status_helper.php';
-// Set timezone
-date_default_timezone_set('Asia/Manila'); // Or your local timezone
+require_once __DIR__ . '/../includes/admin_settings.php';
+// Keep PHP and MySQL sessions aligned to Manila time for attendance timestamps.
+date_default_timezone_set('Asia/Manila');
 // Error reporting (disable in production)
 error_reporting(E_ALL);
 ini_set('display_errors', 1);
@@ -25,6 +26,7 @@ try {
             PDO::ATTR_EMULATE_PREPARES => false
         ]
     );
+    $pdo->exec("SET time_zone = '+08:00'");
     
     // Test connection
     $pdo->query("SELECT 1");
@@ -242,8 +244,9 @@ function redirect_if_logged_in() {
             $admin = $stmt->fetch();
             
             if ($admin && $admin['account_status'] === 'approved') {
-                if (file_exists('admin/dashboard.php')) {
-                    header('Location: admin/dashboard.php');
+                $landingPath = getAdminLandingPath($pdo, (int) $_SESSION['admin_id']);
+                if (file_exists($landingPath)) {
+                    header('Location: ' . $landingPath);
                     exit();
                 }
             }
@@ -321,7 +324,6 @@ function create_event_tables() {
     foreach ($tables_sql as $table => $sql) {
         try {
             $pdo->exec($sql);
-            error_log("Table $table created or already exists.");
         } catch (PDOException $e) {
             error_log("Table creation error for $table: " . $e->getMessage());
         }
@@ -405,6 +407,7 @@ function check_and_create_tables() {
 
 // Initialize tables
 check_and_create_tables();
+ensureAdminSettingsTable($pdo);
 
 // Keep event statuses aligned with current date/time globally.
 if (function_exists('ensureEventStatusesAreCurrent')) {

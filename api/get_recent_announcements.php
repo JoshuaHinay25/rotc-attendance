@@ -25,13 +25,6 @@ try {
     $where_clauses = ["a.status = 'published'", "a.announcement_date >= DATE_SUB(CURDATE(), INTERVAL 7 DAY)"];
     $params = [];
     
-    // Filter by target audience based on user type
-    if ($user_type === 'cadet') {
-        $where_clauses[] = "(a.target_audience IN ('all', 'cadets', 'both'))";
-    } elseif ($user_type === 'mp') {
-        $where_clauses[] = "(a.target_audience IN ('all', 'mp', 'both'))";
-    }
-    
     $where_sql = 'WHERE ' . implode(' AND ', $where_clauses);
     
     // Get recent announcements with read status if user_id provided
@@ -50,12 +43,6 @@ try {
                 AND arl.user_id = ? AND arl.user_type = ?
             $where_sql
             ORDER BY 
-                CASE a.priority
-                    WHEN 'urgent' THEN 1
-                    WHEN 'high' THEN 2
-                    WHEN 'medium' THEN 3
-                    WHEN 'low' THEN 4
-                END,
                 a.announcement_date DESC,
                 a.announcement_time DESC
             LIMIT 5
@@ -70,12 +57,6 @@ try {
             LEFT JOIN admins ad ON a.created_by = ad.id
             $where_sql
             ORDER BY 
-                CASE a.priority
-                    WHEN 'urgent' THEN 1
-                    WHEN 'high' THEN 2
-                    WHEN 'medium' THEN 3
-                    WHEN 'low' THEN 4
-                END,
                 a.announcement_date DESC,
                 a.announcement_time DESC
             LIMIT 5
@@ -101,7 +82,6 @@ try {
             'time_formatted' => $announcement_time->format('g:i A') . ' - ' . $end_time->format('g:i A'),
             'location' => $ann['location'] ?? '',
             'dress_code' => $ann['dress_code'] ?? '',
-            'priority' => $ann['priority'],
             'created_by_name' => $ann['creator_name'] ?? 'Admin',
         ];
         

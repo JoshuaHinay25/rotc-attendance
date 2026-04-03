@@ -41,7 +41,17 @@ if (empty($data->token) || empty($data->new_password)) {
 }
 
 $token = $data->token;
-$new_password = password_hash($data->new_password, PASSWORD_DEFAULT);
+$raw_password = (string)$data->new_password;
+if (strlen($raw_password) < 8) {
+    http_response_code(400);
+    echo json_encode([
+        "success" => false,
+        "message" => "Password must be at least 8 characters"
+    ]);
+    exit;
+}
+
+$new_password = password_hash($raw_password, PASSWORD_DEFAULT);
 
 try {
     // Begin transaction
@@ -92,11 +102,11 @@ try {
     $email = $reset['email'];
     
     // Update password in cadet_accounts
-    $update_query = "UPDATE cadet_accounts SET password = ? WHERE email = ?";
+    $update_query = "UPDATE cadet_accounts SET password = ? WHERE email = ? AND is_archived = 0";
     $update_stmt = $pdo->prepare($update_query);
     $update_result = $update_stmt->execute([$new_password, $email]);
     
-    if (!$update_result) {
+    if (!$update_result || $update_stmt->rowCount() === 0) {
         $pdo->rollBack();
         http_response_code(500);
         echo json_encode([
@@ -134,11 +144,11 @@ try {
     if ($pdo->inTransaction()) {
         $pdo->rollBack();
     }
+    error_log("Database error in reset_password.php: " . $e->getMessage());
     http_response_code(500);
     echo json_encode([
         "success" => false,
-        "message" => "Database error occurred",
-        "debug" => $e->getMessage()
+        "message" => "Database error occurred"
     ]);
 }
 ?>
